@@ -1,27 +1,28 @@
 # Keep the name and author **STABLE** after publishing. Together they form the plugin ID.
-name: helloworld
-author: Soulter
-version: "v1.3.0"
-desc: AstrBot 插件示例。
+name: astrbot_plugin_context_state
+author: Jiynet
+version: "v1.0.0"
+desc: Context State Engine Phase 0 最小验证插件。
 
-display_name: Hello World
-repo: https://github.com/Soulter/helloworld
+display_name: Context State Demo
 
 # Optional examples. Uncomment and customize the fields you need. See: https://docs.astrbot.app/dev/star/plugin-new.html#plugin-metadata
-# short_desc: 回复问候并复述收到的消息。
-# category: utility # Recommend: utility, ai_context, entertainment, game, media, productivity, integration, platform_adapter, provider_adapter, other. See: https://docs.astrbot.app/dev/star/plugin-new.html#%E6%8E%A8%E8%8D%90%E7%9A%84%E6%8F%92%E4%BB%B6%E5%B8%82%E5%9C%BA%E5%88%86%E7%B1%BB
-# tags:
-#   - example
-# social_link: https://github.com/Soulter
-# support_platforms:
-#   - aiocqhttp
-#   - qq_official
-#   - qq_official_webhook
-#   - lark
-#   - weixin_oc
-#   - telegram
-#   - discord
-# astrbot_version: ">=4.30.0"
+short_desc: 验证单聊状态持久化与临时 LLM 上下文注入。
+category: ai_context
+tags:
+ - context
+ - state
+ - demo
+social_link: https://github.com/Jiynet
+support_platforms:
+# - aiocqhttp
+# - qq_official
+# - qq_official_webhook
+ - lark
+# - weixin_oc
+# - telegram
+# - discord
+astrbot_version: ">=4.30.5,<4.31"
 
 # contributors:
 #   - name: Soulter
