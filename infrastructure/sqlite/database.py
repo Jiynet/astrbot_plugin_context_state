@@ -1,0 +1,247 @@
+"""SQLite connection and schema migration management."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import sqlite3
+from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+
+import aiosqlite
+
+from ...core.errors import (
+    ContextStateError,
+    DatabaseInitializationError,
+    MigrationError,
+    RepositoryNotInitializedError,
+    SchemaVersionError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Migration:
+    """One sequential SQLite schema migration."""
+
+    version: int
+    statements: tuple[str, ...]
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(
+        version=1,
+        statements=(
+            """
+            CREATE TABLE observations (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                observation_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                source_id TEXT,
+                observed_at TEXT NOT NULL,
+                occurred_at TEXT,
+                extraction_method TEXT NOT NULL,
+                extraction_confidence REAL,
+                confidence REAL,
+                raw_reference TEXT,
+                processing_status TEXT NOT NULL CHECK (
+                    processing_status IN (
+                        'pending',
+                        'processed',
+                        'rejected',
+                        'failed'
+                    )
+                ),
+                idempotency_key TEXT,
+                UNIQUE (subject_id, idempotency_key)
+            )
+            """,
+            """
+            CREATE INDEX idx_observations_subject_observed_at
+            ON observations (subject_id, observed_at)
+            """,
+        ),
+    ),
+)
+
+
+class SqliteDatabase:
+    """Manage an async SQLite connection and its ordered migrations."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        migrations: Sequence[Migration] = MIGRATIONS,
+        busy_timeout_seconds: float = 5.0,
+    ) -> None:
+        """Create a database manager without performing I/O.
+
+        Args:
+            path: Database file path injected by the caller.
+            migrations: Ordered migrations available to this database.
+            busy_timeout_seconds: SQLite busy timeout for lock waits.
+
+        Raises:
+            ValueError: If the timeout is invalid.
+        """
+        if not math.isfinite(busy_timeout_seconds) or busy_timeout_seconds <= 0:
+            raise ValueError("busy_timeout_seconds must be finite and positive")
+        self._path = Path(path)
+        self._migrations = tuple(migrations)
+        self._busy_timeout_seconds = busy_timeout_seconds
+        self._connection: aiosqlite.Connection | None = None
+
+    @property
+    def connection(self) -> aiosqlite.Connection:
+        """Return the open connection.
+
+        Returns:
+            The active aiosqlite connection.
+
+        Raises:
+            RepositoryNotInitializedError: If the database is not open.
+        """
+        if self._connection is None:
+            raise RepositoryNotInitializedError(
+                "SQLite database is not initialized or has been closed"
+            )
+        return self._connection
+
+    @property
+    def is_open(self) -> bool:
+        """Return whether the database has an active connection."""
+        return self._connection is not None
+
+    async def initialize(self) -> None:
+        """Open the database and apply pending migrations.
+
+        Calls on an already open instance verify and apply migrations without
+        replacing the active connection.
+
+        Raises:
+            DatabaseInitializationError: If the file or connection cannot open.
+            MigrationError: If a migration fails.
+            SchemaVersionError: If the database is newer than this code.
+        """
+        if self._connection is not None:
+            await self._apply_migrations(self._connection)
+            return
+
+        try:
+            await asyncio.to_thread(
+                self._path.parent.mkdir,
+                parents=True,
+                exist_ok=True,
+            )
+        except OSError as exc:
+            raise DatabaseInitializationError(
+                f"Unable to create database directory: {self._path.parent}"
+            ) from exc
+
+        connection: aiosqlite.Connection | None = None
+        try:
+            connection = await aiosqlite.connect(
+                str(self._path),
+                timeout=self._busy_timeout_seconds,
+                isolation_level=None,
+            )
+            self._connection = connection
+            await self._configure_connection(connection)
+            await self._apply_migrations(connection)
+        except ContextStateError:
+            await self._discard_connection()
+            raise
+        except (OSError, sqlite3.Error) as exc:
+            await self._discard_connection()
+            raise DatabaseInitializationError(
+                f"Unable to initialize SQLite database at {self._path}"
+            ) from exc
+
+    async def close(self) -> None:
+        """Close the connection if it is open."""
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            await connection.close()
+
+    async def _configure_connection(
+        self,
+        connection: aiosqlite.Connection,
+    ) -> None:
+        connection.row_factory = aiosqlite.Row
+        busy_timeout_ms = max(1, int(self._busy_timeout_seconds * 1000))
+        cursor = await connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        await cursor.close()
+        cursor = await connection.execute("PRAGMA foreign_keys = ON")
+        await cursor.close()
+        cursor = await connection.execute("PRAGMA journal_mode = WAL")
+        await cursor.fetchone()
+        await cursor.close()
+
+    async def _apply_migrations(
+        self,
+        connection: aiosqlite.Connection,
+    ) -> None:
+        self._validate_migrations()
+        latest_version = self._migrations[-1].version if self._migrations else 0
+        current_version = await self._get_user_version(connection)
+        if current_version > latest_version:
+            raise SchemaVersionError(
+                f"Database schema version {current_version} is newer than "
+                f"supported version {latest_version}"
+            )
+
+        for migration in self._migrations:
+            if migration.version <= current_version:
+                continue
+            try:
+                await connection.execute("BEGIN IMMEDIATE")
+                for statement in migration.statements:
+                    cursor = await connection.execute(statement)
+                    await cursor.close()
+                cursor = await connection.execute(
+                    f"PRAGMA user_version = {migration.version:d}"
+                )
+                await cursor.close()
+                await connection.commit()
+            except asyncio.CancelledError:
+                await self._safe_rollback(connection)
+                raise
+            except Exception as exc:
+                await self._safe_rollback(connection)
+                raise MigrationError(
+                    f"Migration version {migration.version} failed"
+                ) from exc
+            current_version = migration.version
+
+    def _validate_migrations(self) -> None:
+        versions = [migration.version for migration in self._migrations]
+        expected = list(range(1, len(versions) + 1))
+        if versions != expected:
+            raise MigrationError("Migrations must be sequential starting at version 1")
+
+    @staticmethod
+    async def _get_user_version(connection: aiosqlite.Connection) -> int:
+        cursor = await connection.execute("PRAGMA user_version")
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return 0
+        return int(row[0])
+
+    @staticmethod
+    async def _safe_rollback(connection: aiosqlite.Connection) -> None:
+        with suppress(sqlite3.Error):
+            await connection.rollback()
+
+    async def _discard_connection(self) -> None:
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            with suppress(Exception):
+                await connection.close()
