@@ -1,0 +1,84 @@
+"""AstrBot identity, command marker, and timezone extraction."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from urllib.parse import quote
+
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.star import Context
+
+COMMAND_HANDLED_EXTRA_KEY = "_context_state_command_handled"
+DEFAULT_TIMEZONE = "UTC"
+
+
+@dataclass(frozen=True, slots=True)
+class EventIdentity:
+    """Stable host-side identity extracted from one private message."""
+
+    subject_id: str
+    platform_id: str
+    sender_id: str
+    message_id: str
+    idempotency_key: str
+
+
+def resolve_event_identity(event: AstrMessageEvent) -> EventIdentity | None:
+    """Resolve a private message identity without using UMO or nicknames.
+
+    Args:
+        event: Incoming AstrBot event.
+
+    Returns:
+        Stable identity fields, or None for non-message/private/incomplete events.
+    """
+    if event.event_kind != "message" or not event.is_private_chat():
+        return None
+    platform_id = str(event.get_platform_id() or "")
+    sender_id = str(event.get_sender_id() or "")
+    message_id = str(getattr(event.message_obj, "message_id", "") or "")
+    if not platform_id or not sender_id or not message_id:
+        return None
+
+    encoded_platform = quote(platform_id, safe="")
+    encoded_sender = quote(sender_id, safe="")
+    encoded_message = quote(message_id, safe="")
+    return EventIdentity(
+        subject_id=f"{encoded_platform}:{encoded_sender}",
+        platform_id=platform_id,
+        sender_id=sender_id,
+        message_id=message_id,
+        idempotency_key=f"{encoded_platform}:{encoded_message}",
+    )
+
+
+def mark_command_handled(event: AstrMessageEvent) -> None:
+    """Mark an event as consumed by this plugin's command path."""
+    event.set_extra(COMMAND_HANDLED_EXTRA_KEY, True)
+
+
+def was_command_handled(event: AstrMessageEvent) -> bool:
+    """Return whether this plugin's command path already handled the event."""
+    return bool(event.get_extra(COMMAND_HANDLED_EXTRA_KEY, False))
+
+
+def resolve_event_timezone(
+    context: Context,
+    event: AstrMessageEvent,
+) -> str:
+    """Read the effective session timezone from AstrBot configuration.
+
+    Args:
+        context: AstrBot plugin context.
+        event: Event whose UMO identifies the session configuration.
+
+    Returns:
+        Configured IANA timezone, or UTC only when no timezone was configured.
+    """
+    config = context.get_config(umo=event.unified_msg_origin) or {}
+    if not isinstance(config, dict):
+        raise TypeError("AstrBot session configuration must be a mapping")
+    value = config.get("timezone")
+    if isinstance(value, str) and value.strip():
+        return value
+    return DEFAULT_TIMEZONE

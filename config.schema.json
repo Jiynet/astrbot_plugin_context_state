@@ -1,0 +1,12 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用用户时间状态管理和模型临时上下文注入。",
+    "default": true
+  },
+  "max_context_chars": {
+    "type": "int",
+    "description": "临时状态卡的最大字符数，允许范围为 200 到 4000。",
+    "default": 1200
+  }
+}

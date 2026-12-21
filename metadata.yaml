@@ -2,17 +2,17 @@
 name: astrbot_plugin_context_state
 author: Jiynet
 version: "v1.0.0"
-desc: Context State Engine Phase 0 最小验证插件。
+desc: 维护用户显式时间状态，并在原生 LLM 请求中按需提供临时上下文。
 
-display_name: Context State Demo
+display_name: Context State Engine
 
 # Optional examples. Uncomment and customize the fields you need. See: https://docs.astrbot.app/dev/star/plugin-new.html#plugin-metadata
-short_desc: 验证单聊状态持久化与临时 LLM 上下文注入。
+short_desc: 管理用户时间状态并临时注入精简上下文。
 category: ai_context
 tags:
  - context
  - state
- - demo
+ - temporal
 social_link: https://github.com/Jiynet
 support_platforms:
 # - aiocqhttp
