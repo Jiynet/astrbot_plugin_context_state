@@ -36,9 +36,10 @@ data/plugin_data/astrbot_plugin_context_state/phase0_demo.sqlite3
 在 AstrBot 仓库根目录执行：
 
 ```bash
-uv run pytest data/plugins/astrbot_plugin_context_state/tests/test_phase0_demo.py -q
+uv run pytest data/plugins/astrbot_plugin_context_state/tests -q
 ```
 
 该测试使用本地 `FakeDemoProvider`，不需要真实 API Key。它会经过真实 AstrBot
 `call_event_hook` 和 `AgentRunner` 请求组装路径，并断言状态落盘、请求非目标字段不变、
-Provider 收到完整上下文以及 assistant 回复正常。
+Provider 收到完整上下文以及 assistant 回复正常；同时验证插件数据目录和插件服务的
+初始化失败、卸载失效与重载恢复行为。
