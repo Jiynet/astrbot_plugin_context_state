@@ -363,7 +363,7 @@ def test_core_and_infrastructure_do_not_import_astrbot():
     plugin_root = Path(__file__).resolve().parents[1]
     forbidden_imports: list[tuple[Path, int, str]] = []
 
-    for directory in ("core", "infrastructure"):
+    for directory in ("core", "domains", "infrastructure"):
         for path in sorted((plugin_root / directory).rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):

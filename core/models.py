@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, Literal
 
 SourceKind = Literal[
@@ -68,3 +70,191 @@ class ObservationSaveResult:
 
     observation: Observation
     created: bool
+
+
+FactStatus = Literal["active", "superseded", "revoked"]
+AuditAction = Literal["created", "superseded", "revoked", "corrected", "confirmed"]
+
+
+def _datetime_to_dict(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class StateFact:
+    """A durable, time-bounded fact derived from an Observation.
+
+    Attributes:
+        id: Unique fact identifier.
+        subject_id: Subject that owns the fact.
+        domain: Domain that defines the fact semantics.
+        key: Dimension or key within the domain.
+        value: JSON-compatible fact value.
+        source_observation_id: Observation that produced the fact.
+        source_type: Source category copied from the Observation.
+        confidence: Optional source confidence.
+        valid_from: Inclusive reality-time start.
+        valid_to: Exclusive reality-time end, or None when no end is known.
+        created_at: System time at which the fact was recorded.
+        status: Business lifecycle state, independent of time expiry.
+        created_by: Actor or rule that created the fact.
+        supersedes_fact_id: Previous fact replaced by this fact.
+    """
+
+    id: str
+    subject_id: str
+    domain: str
+    key: str
+    value: Any
+    source_observation_id: str | None
+    source_type: str
+    confidence: float | None
+    valid_from: datetime
+    valid_to: datetime | None
+    created_at: datetime
+    status: FactStatus
+    created_by: str | None = None
+    supersedes_fact_id: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "id": self.id,
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "key": self.key,
+            "value": self.value,
+            "source_observation_id": self.source_observation_id,
+            "source_type": self.source_type,
+            "confidence": self.confidence,
+            "valid_from": _datetime_to_dict(self.valid_from),
+            "valid_to": _datetime_to_dict(self.valid_to),
+            "created_at": _datetime_to_dict(self.created_at),
+            "status": self.status,
+            "created_by": self.created_by,
+            "supersedes_fact_id": self.supersedes_fact_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateAudit:
+    """An audit entry for a Fact lifecycle change."""
+
+    id: str
+    subject_id: str
+    domain: str
+    object_type: str
+    object_id: str
+    action: AuditAction
+    before: dict[str, Any] | None
+    after: dict[str, Any] | None
+    reason: str
+    source_observation_id: str | None
+    actor: str
+    occurred_at: datetime
+    effective_at: datetime
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "id": self.id,
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "object_type": self.object_type,
+            "object_id": self.object_id,
+            "action": self.action,
+            "before": self.before,
+            "after": self.after,
+            "reason": self.reason,
+            "source_observation_id": self.source_observation_id,
+            "actor": self.actor,
+            "occurred_at": _datetime_to_dict(self.occurred_at),
+            "effective_at": _datetime_to_dict(self.effective_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessingDecision:
+    """Domain decision to create and/or supersede state facts."""
+
+    new_fact: StateFact | None = None
+    superseded_fact_ids: tuple[str, ...] = ()
+    audit_entries: tuple[StateAudit, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StateProjection:
+    """A read-only state calculation for one subject and domain."""
+
+    subject_id: str
+    domain: str
+    state: str
+    attributes: Mapping[str, Any]
+    confidence: float | None = None
+    evidence_ids: tuple[str, ...] = ()
+    as_of: datetime | None = None
+    valid_until: datetime | None = None
+    uncertainty: str | None = None
+    basis: str | None = None
+    reason: str | None = None
+    state_version: int | None = None
+    context_version: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "state": self.state,
+            "attributes": dict(self.attributes),
+            "confidence": self.confidence,
+            "evidence_ids": list(self.evidence_ids),
+            "as_of": _datetime_to_dict(self.as_of),
+            "valid_until": _datetime_to_dict(self.valid_until),
+            "uncertainty": self.uncertainty,
+            "basis": self.basis,
+            "reason": self.reason,
+            "state_version": self.state_version,
+            "context_version": self.context_version,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ContextSnapshot:
+    """Read-only collection of requested domain projections."""
+
+    subject_id: str
+    generated_at: datetime
+    timezone: str
+    projections: Mapping[str, StateProjection]
+    snapshot_id: str
+    state_version: int = 0
+    context_version: int = 0
+    timezone_source: str = "caller"
+    stale: bool = False
+    schema_version: int = 1
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "subject_id": self.subject_id,
+            "generated_at": _datetime_to_dict(self.generated_at),
+            "timezone": self.timezone,
+            "projections": {
+                domain: projection.to_dict()
+                for domain, projection in sorted(self.projections.items())
+            },
+            "snapshot_id": self.snapshot_id,
+            "state_version": self.state_version,
+            "context_version": self.context_version,
+            "timezone_source": self.timezone_source,
+            "stale": self.stale,
+            "schema_version": self.schema_version,
+        }
+
+
+def immutable_mapping(values: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return a shallow immutable mapping copy."""
+    return MappingProxyType(dict(values))

@@ -7,6 +7,7 @@ from .errors import (
     ContextStateError,
     DatabaseError,
     DatabaseInitializationError,
+    DomainNotRegisteredError,
     EngineNotInitializedError,
     MigrationError,
     ObservationValidationError,
@@ -14,16 +15,29 @@ from .errors import (
     RepositoryNotInitializedError,
     SchemaVersionError,
 )
-from .models import Observation, ObservationSaveResult
-from .repository import ObservationRepository
+from .models import (
+    ContextSnapshot,
+    Observation,
+    ObservationSaveResult,
+    ProcessingDecision,
+    StateAudit,
+    StateFact,
+    StateProjection,
+)
+from .repository import ObservationRepository, StateRepository
+from .resolver import DomainProcessor, DomainResolver
 
 __all__ = [
     "Clock",
     "ClockError",
     "ContextStateEngine",
+    "ContextSnapshot",
     "ContextStateError",
     "DatabaseError",
     "DatabaseInitializationError",
+    "DomainNotRegisteredError",
+    "DomainProcessor",
+    "DomainResolver",
     "EngineNotInitializedError",
     "MigrationError",
     "Observation",
@@ -31,7 +45,12 @@ __all__ = [
     "ObservationSaveResult",
     "ObservationValidationError",
     "PersistenceError",
+    "ProcessingDecision",
     "RepositoryNotInitializedError",
     "SchemaVersionError",
+    "StateAudit",
+    "StateFact",
+    "StateProjection",
+    "StateRepository",
     "SystemClock",
 ]

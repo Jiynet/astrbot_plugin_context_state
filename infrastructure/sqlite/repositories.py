@@ -21,10 +21,14 @@ from ...core.errors import (
 )
 from ...core.models import (
     ExtractionMethod,
+    FactStatus,
     Observation,
     ObservationSaveResult,
+    ProcessingDecision,
     ProcessingStatus,
     SourceKind,
+    StateAudit,
+    StateFact,
 )
 from .database import MIGRATIONS, Migration, SqliteDatabase
 
@@ -180,6 +184,164 @@ class SqliteObservationRepository:
 
         raise PersistenceError("SQLite write retry limit was exhausted")
 
+    async def list_active_facts(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateFact]:
+        """Return active facts for a subject and domain.
+
+        Args:
+            subject_id: Subject whose facts are requested.
+            domain: Domain to query.
+
+        Returns:
+            Active facts ordered by creation time and identifier.
+
+        Raises:
+            RepositoryNotInitializedError: If the repository is not open.
+            PersistenceError: If the read fails or stored data is invalid.
+        """
+        if not self._database.is_open:
+            raise RepositoryNotInitializedError(
+                "SQLite observation repository is not initialized or has been closed"
+            )
+        try:
+            cursor = await self._database.connection.execute(
+                """
+                SELECT *
+                FROM state_facts
+                WHERE subject_id = ? AND domain = ? AND status = 'active'
+                ORDER BY created_at, id
+                """,
+                (subject_id, domain),
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return [self._decode_fact(row) for row in rows]
+        except asyncio.CancelledError:
+            raise
+        except PersistenceError:
+            raise
+        except Exception as exc:
+            raise PersistenceError("Unable to read active state facts") from exc
+
+    async def apply_processing(
+        self,
+        observation_id: str,
+        decision: ProcessingDecision | None,
+    ) -> None:
+        """Apply Fact, Audit, and Observation status changes atomically.
+
+        Args:
+            observation_id: Observation being finalized.
+            decision: Domain transition, or None to reject the observation.
+
+        Raises:
+            RepositoryNotInitializedError: If the repository is not open.
+            PersistenceError: If the transaction fails.
+        """
+        if not self._database.is_open:
+            raise RepositoryNotInitializedError(
+                "SQLite observation repository is not initialized or has been closed"
+            )
+        connection = self._database.connection
+
+        for attempt in range(self._max_write_attempts):
+            try:
+                await connection.execute("BEGIN IMMEDIATE")
+                cursor = await connection.execute(
+                    """
+                    SELECT subject_id, domain, processing_status
+                    FROM observations
+                    WHERE id = ?
+                    """,
+                    (observation_id,),
+                )
+                observation_row = await cursor.fetchone()
+                await cursor.close()
+                if observation_row is None:
+                    raise PersistenceError(
+                        f"Observation {observation_id!r} does not exist"
+                    )
+
+                if observation_row["processing_status"] != "pending":
+                    await connection.commit()
+                    return
+
+                subject_id = cast(str, observation_row["subject_id"])
+                domain = cast(str, observation_row["domain"])
+                if decision is None:
+                    await self._set_observation_status(
+                        connection,
+                        observation_id,
+                        "rejected",
+                    )
+                    await connection.commit()
+                    return
+
+                self._validate_decision(
+                    observation_id,
+                    subject_id,
+                    domain,
+                    decision,
+                )
+                for fact_id in decision.superseded_fact_ids:
+                    cursor = await connection.execute(
+                        """
+                        UPDATE state_facts
+                        SET status = 'superseded'
+                        WHERE id = ?
+                          AND subject_id = ?
+                          AND domain = ?
+                          AND status = 'active'
+                        """,
+                        (fact_id, subject_id, domain),
+                    )
+                    rowcount = cursor.rowcount
+                    await cursor.close()
+                    if rowcount != 1:
+                        raise PersistenceError(
+                            f"Fact {fact_id!r} is not active for this subject/domain"
+                        )
+
+                if decision.new_fact is not None:
+                    await self._insert_fact(connection, decision.new_fact)
+                for audit in decision.audit_entries:
+                    await self._insert_audit(connection, audit)
+
+                await self._set_observation_status(
+                    connection,
+                    observation_id,
+                    "processed",
+                )
+                await connection.commit()
+                return
+            except asyncio.CancelledError:
+                await self._safe_rollback(connection)
+                raise
+            except sqlite3.OperationalError as exc:
+                await self._safe_rollback(connection)
+                if (
+                    self._is_locked_error(exc)
+                    and attempt + 1 < self._max_write_attempts
+                ):
+                    await asyncio.sleep(self._retry_delay_seconds * (2**attempt))
+                    continue
+                raise PersistenceError(
+                    "SQLite could not apply Observation processing"
+                ) from exc
+            except PersistenceError:
+                await self._safe_rollback(connection)
+                raise
+            except Exception as exc:
+                await self._safe_rollback(connection)
+                raise PersistenceError(
+                    "Unexpected failure while applying Observation processing"
+                ) from exc
+
+        raise PersistenceError("SQLite write retry limit was exhausted")
+
     async def _find_conflict(
         self,
         connection: aiosqlite.Connection,
@@ -259,6 +421,203 @@ class SqliteObservationRepository:
         )
 
     @staticmethod
+    def _validate_decision(
+        observation_id: str,
+        subject_id: str,
+        domain: str,
+        decision: ProcessingDecision,
+    ) -> None:
+        if len(set(decision.superseded_fact_ids)) != len(decision.superseded_fact_ids):
+            raise PersistenceError(
+                "Processing decision contains duplicate superseded fact IDs"
+            )
+        if decision.new_fact is not None:
+            if (
+                decision.new_fact.subject_id != subject_id
+                or decision.new_fact.domain != domain
+            ):
+                raise PersistenceError(
+                    "New fact subject/domain does not match Observation"
+                )
+            if decision.new_fact.status != "active":
+                raise PersistenceError("New facts must be created with active status")
+            supersedes = decision.new_fact.supersedes_fact_id
+            if (
+                supersedes is not None
+                and supersedes not in decision.superseded_fact_ids
+            ):
+                raise PersistenceError(
+                    "New fact supersedes a fact not included in the decision"
+                )
+        created_audit_ids = {
+            audit.object_id
+            for audit in decision.audit_entries
+            if audit.action == "created"
+        }
+        superseded_audit_ids = {
+            audit.object_id
+            for audit in decision.audit_entries
+            if audit.action in {"superseded", "revoked"}
+        }
+        if (
+            decision.new_fact is not None
+            and decision.new_fact.id not in created_audit_ids
+        ):
+            raise PersistenceError("New fact is missing its created Audit entry")
+        if any(
+            fact_id not in superseded_audit_ids
+            for fact_id in decision.superseded_fact_ids
+        ):
+            raise PersistenceError("Superseded fact is missing its Audit entry")
+        for audit in decision.audit_entries:
+            if audit.subject_id != subject_id or audit.domain != domain:
+                raise PersistenceError(
+                    "Audit subject/domain does not match Observation"
+                )
+            if (
+                audit.source_observation_id is not None
+                and audit.source_observation_id != observation_id
+            ):
+                raise PersistenceError(
+                    "Audit source observation does not match processed Observation"
+                )
+
+    @staticmethod
+    async def _set_observation_status(
+        connection: aiosqlite.Connection,
+        observation_id: str,
+        status: str,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            UPDATE observations
+            SET processing_status = ?
+            WHERE id = ?
+            """,
+            (status, observation_id),
+        )
+        rowcount = cursor.rowcount
+        await cursor.close()
+        if rowcount != 1:
+            raise PersistenceError(
+                f"Unable to update Observation {observation_id!r} status"
+            )
+
+    @staticmethod
+    async def _insert_fact(
+        connection: aiosqlite.Connection,
+        fact: StateFact,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            INSERT INTO state_facts (
+                id,
+                subject_id,
+                domain,
+                key,
+                value_json,
+                source_observation_id,
+                source_type,
+                confidence,
+                valid_from,
+                valid_to,
+                created_at,
+                status,
+                created_by,
+                supersedes_fact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                fact.id,
+                fact.subject_id,
+                fact.domain,
+                fact.key,
+                json.dumps(
+                    fact.value,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                fact.source_observation_id,
+                fact.source_type,
+                fact.confidence,
+                SqliteObservationRepository._serialize_datetime(fact.valid_from),
+                (
+                    SqliteObservationRepository._serialize_datetime(fact.valid_to)
+                    if fact.valid_to is not None
+                    else None
+                ),
+                SqliteObservationRepository._serialize_datetime(fact.created_at),
+                fact.status,
+                fact.created_by,
+                fact.supersedes_fact_id,
+            ),
+        )
+        await cursor.close()
+
+    @staticmethod
+    async def _insert_audit(
+        connection: aiosqlite.Connection,
+        audit: StateAudit,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            INSERT INTO state_audits (
+                id,
+                subject_id,
+                domain,
+                object_type,
+                object_id,
+                action,
+                before_json,
+                after_json,
+                reason,
+                source_observation_id,
+                actor,
+                occurred_at,
+                effective_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit.id,
+                audit.subject_id,
+                audit.domain,
+                audit.object_type,
+                audit.object_id,
+                audit.action,
+                (
+                    json.dumps(
+                        audit.before,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    if audit.before is not None
+                    else None
+                ),
+                (
+                    json.dumps(
+                        audit.after,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    if audit.after is not None
+                    else None
+                ),
+                audit.reason,
+                audit.source_observation_id,
+                audit.actor,
+                SqliteObservationRepository._serialize_datetime(audit.occurred_at),
+                SqliteObservationRepository._serialize_datetime(audit.effective_at),
+            ),
+        )
+        await cursor.close()
+
+    @staticmethod
     def _serialize_datetime(value: datetime) -> str:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ObservationValidationError(
@@ -296,6 +655,34 @@ class SqliteObservationRepository:
             raw_reference=cast(str | None, row["raw_reference"]),
             processing_status=cast(ProcessingStatus, row["processing_status"]),
             idempotency_key=cast(str | None, row["idempotency_key"]),
+        )
+
+    @staticmethod
+    def _decode_fact(row: sqlite3.Row) -> StateFact:
+        value = json.loads(cast(str, row["value_json"]))
+        return StateFact(
+            id=cast(str, row["id"]),
+            subject_id=cast(str, row["subject_id"]),
+            domain=cast(str, row["domain"]),
+            key=cast(str, row["key"]),
+            value=cast(Any, value),
+            source_observation_id=cast(str | None, row["source_observation_id"]),
+            source_type=cast(str, row["source_type"]),
+            confidence=cast(float | None, row["confidence"]),
+            valid_from=SqliteObservationRepository._parse_datetime(
+                cast(str, row["valid_from"])
+            ),
+            valid_to=(
+                SqliteObservationRepository._parse_datetime(cast(str, row["valid_to"]))
+                if row["valid_to"] is not None
+                else None
+            ),
+            created_at=SqliteObservationRepository._parse_datetime(
+                cast(str, row["created_at"])
+            ),
+            status=cast(FactStatus, row["status"]),
+            created_by=cast(str | None, row["created_by"]),
+            supersedes_fact_id=cast(str | None, row["supersedes_fact_id"]),
         )
 
     @staticmethod

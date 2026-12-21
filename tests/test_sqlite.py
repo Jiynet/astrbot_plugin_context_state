@@ -53,7 +53,7 @@ async def test_migrations_are_repeatable_and_data_survives_reopen(tmp_path):
     await repository.initialize()
     await repository.initialize()
 
-    assert scalar(path, "PRAGMA user_version") == 1
+    assert scalar(path, "PRAGMA user_version") == 2
     assert (
         scalar(
             path,
@@ -129,14 +129,14 @@ async def test_failed_migration_rolls_back_schema_and_version(tmp_path):
 async def test_newer_database_schema_is_rejected(tmp_path):
     path = tmp_path / "state.sqlite3"
     with sqlite3.connect(path) as connection:
-        connection.execute("PRAGMA user_version = 2")
+        connection.execute("PRAGMA user_version = 3")
     repository = SqliteObservationRepository(path)
 
     with pytest.raises(SchemaVersionError):
         await repository.initialize()
 
     assert repository.is_initialized is False
-    assert scalar(path, "PRAGMA user_version") == 2
+    assert scalar(path, "PRAGMA user_version") == 3
 
 
 @pytest.mark.asyncio

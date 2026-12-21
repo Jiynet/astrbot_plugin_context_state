@@ -17,6 +17,10 @@ class EngineNotInitializedError(ContextStateError, RuntimeError):
     """Raised when an Engine is used before initialization or after closing."""
 
 
+class DomainNotRegisteredError(ContextStateError, LookupError):
+    """Raised when no processor or resolver is registered for a domain."""
+
+
 class RepositoryNotInitializedError(ContextStateError, RuntimeError):
     """Raised when a repository is used before initialization or after closing."""
 

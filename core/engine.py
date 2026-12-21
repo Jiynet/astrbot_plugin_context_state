@@ -6,24 +6,31 @@ import asyncio
 import json
 import math
 import re
+import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Any, cast
 
 from .clock import Clock
 from .errors import (
     ClockError,
+    DomainNotRegisteredError,
     EngineNotInitializedError,
     ObservationValidationError,
 )
 from .models import (
+    ContextSnapshot,
     ExtractionMethod,
     Observation,
     ObservationSaveResult,
     ProcessingStatus,
     SourceKind,
+    StateProjection,
 )
-from .repository import ObservationRepository
+from .repository import ObservationRepository, StateRepository
+from .resolver import DomainProcessor, DomainResolver
 
 MAX_SUBJECT_ID_LENGTH = 512
 MAX_OBSERVATION_ID_LENGTH = 128
@@ -54,15 +61,35 @@ class ContextStateEngine:
         self,
         repository: ObservationRepository,
         clock: Clock,
+        *,
+        processors: Mapping[str, DomainProcessor] | None = None,
+        resolvers: Mapping[str, DomainResolver] | None = None,
     ) -> None:
         """Create an Engine over a repository and clock.
 
         Args:
             repository: Persistence implementation for Observations.
             clock: Clock used to stamp observations without an observed time.
+            processors: Optional domain-specific Observation processors.
+            resolvers: Optional domain-specific state resolvers.
+
+        Raises:
+            TypeError: If domain processing requires missing repository methods.
         """
         self._repository = repository
         self._clock = clock
+        self._processors = dict(processors or {})
+        self._resolvers = dict(resolvers or {})
+        if self._processors or self._resolvers:
+            required_methods = ("list_active_facts", "apply_processing")
+            if any(
+                not callable(getattr(repository, method, None))
+                for method in required_methods
+            ):
+                raise TypeError(
+                    "Repository must implement StateRepository for domain operations"
+                )
+        self._state_repository = cast(StateRepository, repository)
         self._subject_locks: dict[str, asyncio.Lock] = {}
         self._initialized = False
 
@@ -84,6 +111,8 @@ class ContextStateEngine:
         self,
         subject_id: str,
         observation: Observation,
+        *,
+        timezone: str = "UTC",
     ) -> ObservationSaveResult:
         """Validate and persist one Observation.
 
@@ -94,6 +123,7 @@ class ContextStateEngine:
             subject_id: Opaque subject identifier expected to match
                 ``observation.subject_id``.
             observation: Observation supplied by an adapter or caller.
+            timezone: User IANA timezone used by domain processing.
 
         Returns:
             The normalized stored observation and whether it was newly created.
@@ -115,7 +145,159 @@ class ContextStateEngine:
                 observation,
                 received_at,
             )
-            return await self._repository.save(normalized)
+            saved = await self._repository.save(normalized)
+            if not saved.created:
+                return saved
+
+            processor = self._processors.get(normalized.domain)
+            if processor is None:
+                return saved
+
+            active_facts = await self._state_repository.list_active_facts(
+                subject_id,
+                normalized.domain,
+            )
+            decision = processor.process(
+                normalized,
+                active_facts,
+                at=received_at,
+                timezone=timezone,
+            )
+            await self._state_repository.apply_processing(
+                normalized.id,
+                decision,
+            )
+            final_status: ProcessingStatus = (
+                "processed" if decision is not None else "rejected"
+            )
+            return ObservationSaveResult(
+                observation=replace(
+                    saved.observation,
+                    processing_status=final_status,
+                ),
+                created=True,
+            )
+
+    async def resolve(
+        self,
+        subject_id: str,
+        domain: str,
+        at: datetime,
+        *,
+        timezone: str = "UTC",
+    ) -> StateProjection:
+        """Calculate one domain projection at a target time.
+
+        Args:
+            subject_id: Subject whose state is requested.
+            domain: Registered domain name.
+            at: Target timezone-aware time.
+            timezone: User IANA timezone used by the domain.
+
+        Returns:
+            The domain state projection.
+
+        Raises:
+            EngineNotInitializedError: If the Engine is not open.
+            DomainNotRegisteredError: If no resolver exists for the domain.
+            ObservationValidationError: If subject, domain, or time is invalid.
+        """
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        normalized_domain = self._normalize_structured_name(
+            domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        resolver = self._resolvers.get(normalized_domain)
+        if resolver is None:
+            raise DomainNotRegisteredError(
+                f"No resolver is registered for domain {normalized_domain!r}"
+            )
+        target_time = self._normalize_datetime(at, field="at")
+        facts = await self._state_repository.list_active_facts(
+            subject_id,
+            normalized_domain,
+        )
+        return await resolver.resolve(
+            subject_id,
+            target_time,
+            facts,
+            timezone=timezone,
+        )
+
+    async def get_context(
+        self,
+        subject_id: str,
+        domains: list[str] | None = None,
+        at: datetime | None = None,
+        *,
+        timezone: str = "UTC",
+    ) -> ContextSnapshot:
+        """Return a read-only snapshot for the requested domains.
+
+        Args:
+            subject_id: Subject whose projections are requested.
+            domains: Optional domain list; defaults to all registered domains.
+            at: Optional target time; defaults to the Engine clock.
+            timezone: User IANA timezone used by domain resolvers.
+
+        Returns:
+            A JSON-serializable, read-only ContextSnapshot.
+
+        Raises:
+            EngineNotInitializedError: If the Engine is not open.
+            DomainNotRegisteredError: If a requested domain has no resolver.
+            ObservationValidationError: If subject, domain, or time is invalid.
+        """
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        generated_at = self._read_clock()
+        target_time = (
+            generated_at if at is None else self._normalize_datetime(at, field="at")
+        )
+
+        if domains is None:
+            selected_domains = sorted(self._resolvers)
+        else:
+            selected_domains = []
+            for domain in domains:
+                normalized_domain = self._normalize_structured_name(
+                    domain,
+                    field="domain",
+                    max_length=MAX_DOMAIN_LENGTH,
+                )
+                if normalized_domain not in self._resolvers:
+                    raise DomainNotRegisteredError(
+                        f"No resolver is registered for domain {normalized_domain!r}"
+                    )
+                if normalized_domain not in selected_domains:
+                    selected_domains.append(normalized_domain)
+
+        projections: dict[str, StateProjection] = {}
+        for domain in selected_domains:
+            projections[domain] = await self.resolve(
+                subject_id,
+                domain,
+                target_time,
+                timezone=timezone,
+            )
+
+        return ContextSnapshot(
+            subject_id=subject_id,
+            generated_at=generated_at,
+            timezone=timezone,
+            projections=MappingProxyType(projections),
+            snapshot_id=uuid.uuid4().hex,
+        )
 
     def _require_initialized(self) -> None:
         if not self._initialized:

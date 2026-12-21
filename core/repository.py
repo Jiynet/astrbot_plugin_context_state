@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .models import Observation, ObservationSaveResult
+from .models import (
+    Observation,
+    ObservationSaveResult,
+    ProcessingDecision,
+    StateFact,
+)
 
 
 class ObservationRepository(Protocol):
@@ -34,5 +39,44 @@ class ObservationRepository(Protocol):
         Raises:
             RepositoryNotInitializedError: If the repository is not open.
             PersistenceError: If persistence fails.
+        """
+        ...
+
+
+class StateRepository(ObservationRepository, Protocol):
+    """Extend Observation persistence with Fact and Audit operations."""
+
+    async def list_active_facts(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateFact]:
+        """Return active facts for one subject and domain.
+
+        Time validity is evaluated by the Resolver, not by this query.
+
+        Args:
+            subject_id: Subject that owns the facts.
+            domain: Domain to query.
+
+        Returns:
+            Facts whose business status is active.
+        """
+        ...
+
+    async def apply_processing(
+        self,
+        observation_id: str,
+        decision: ProcessingDecision | None,
+    ) -> None:
+        """Persist a domain decision atomically.
+
+        Args:
+            observation_id: Observation being processed.
+            decision: Fact and Audit changes, or None to reject the observation.
+
+        Raises:
+            RepositoryNotInitializedError: If the repository is not open.
+            PersistenceError: If the transaction fails.
         """
         ...

@@ -66,6 +66,72 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=2,
+        statements=(
+            """
+            CREATE TABLE state_facts (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                source_observation_id TEXT REFERENCES observations(id)
+                    ON DELETE SET NULL,
+                source_type TEXT NOT NULL,
+                confidence REAL,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('active', 'superseded', 'revoked')
+                ),
+                created_by TEXT,
+                supersedes_fact_id TEXT REFERENCES state_facts(id)
+                    ON DELETE SET NULL
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX idx_state_facts_source_observation
+            ON state_facts (source_observation_id)
+            WHERE source_observation_id IS NOT NULL
+            """,
+            """
+            CREATE INDEX idx_state_facts_lookup
+            ON state_facts (subject_id, domain, status, valid_from, valid_to)
+            """,
+            """
+            CREATE TABLE state_audits (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                object_type TEXT NOT NULL,
+                object_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK (
+                    action IN (
+                        'created',
+                        'superseded',
+                        'revoked',
+                        'corrected',
+                        'confirmed'
+                    )
+                ),
+                before_json TEXT,
+                after_json TEXT,
+                reason TEXT NOT NULL,
+                source_observation_id TEXT REFERENCES observations(id)
+                    ON DELETE SET NULL,
+                actor TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                effective_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX idx_state_audits_lookup
+            ON state_audits (subject_id, domain, occurred_at)
+            """,
+        ),
+    ),
 )
 
 
