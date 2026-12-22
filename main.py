@@ -14,6 +14,8 @@ from .adapters.astrbot.context_provider import AstrBotContextProvider
 from .adapters.astrbot.event_handler import AstrBotObservationHandler
 from .adapters.astrbot.identity import mark_command_handled, was_command_handled
 from .adapters.astrbot.renderer import TemporalContextRenderer
+from .adapters.astrbot.service import AstrBotContextStateService
+from .adapters.astrbot.telemetry import AstrBotTelemetry
 from .core import Clock, ContextStateEngine, SystemClock
 from .core.delivery import DeterministicDeliveryPolicy
 from .domains.temporal import (
@@ -24,6 +26,7 @@ from .domains.temporal import (
 )
 from .domains.temporal.models import DOMAIN
 from .infrastructure.sqlite import SqliteObservationRepository
+from .service_protocol import ContextStateService
 
 DEFAULT_MAX_CONTEXT_CHARS = 1200
 MIN_CONTEXT_CHARS = 200
@@ -75,6 +78,8 @@ class ContextStatePlugin(Star):
         self._observer: AstrBotObservationHandler | None = None
         self._context_provider: AstrBotContextProvider | None = None
         self._command_handler: StatusCommandHandler | None = None
+        self._service: AstrBotContextStateService | None = None
+        self._telemetry: AstrBotTelemetry | None = None
 
     async def initialize(self) -> None:
         """Initialize SQLite, Engine, and AstrBot adapters."""
@@ -83,6 +88,7 @@ class ContextStatePlugin(Star):
 
         engine: ContextStateEngine | None = None
         try:
+            self._telemetry = AstrBotTelemetry(self.logger)
             path = (
                 self._database_path
                 if self._database_path is not None
@@ -95,6 +101,7 @@ class ContextStatePlugin(Star):
                 processors={DOMAIN: TemporalDomainProcessor()},
                 resolvers={DOMAIN: TemporalResolver()},
                 correctors={DOMAIN: TemporalCorrector()},
+                telemetry=self._telemetry,
             )
             await engine.initialize()
             self._engine = engine
@@ -110,14 +117,18 @@ class ContextStatePlugin(Star):
                 DeterministicDeliveryPolicy(),
                 TemporalContextRenderer(),
                 max_context_chars=self._max_context_chars,
+                telemetry=self._telemetry,
             )
             self._command_handler = StatusCommandHandler(engine, self.context)
+            self._service = AstrBotContextStateService(engine, self.context)
+            self.context.service.provide((ContextStateService, self._service))
         except Exception:
             self.logger.exception("Context State Engine initialization failed")
             self._engine = None
             self._observer = None
             self._context_provider = None
             self._command_handler = None
+            self._service = None
             if engine is not None:
                 try:
                     await engine.close()
@@ -131,6 +142,7 @@ class ContextStatePlugin(Star):
         self._observer = None
         self._context_provider = None
         self._command_handler = None
+        self._service = None
         if engine is not None:
             try:
                 await engine.close()

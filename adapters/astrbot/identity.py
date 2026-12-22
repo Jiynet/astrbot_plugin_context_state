@@ -42,16 +42,19 @@ def resolve_event_identity(event: AstrMessageEvent) -> EventIdentity | None:
     if not platform_id or not sender_id or not message_id:
         return None
 
-    encoded_platform = quote(platform_id, safe="")
-    encoded_sender = quote(sender_id, safe="")
     encoded_message = quote(message_id, safe="")
     return EventIdentity(
-        subject_id=f"{encoded_platform}:{encoded_sender}",
+        subject_id=subject_id_from(platform_id, sender_id),
         platform_id=platform_id,
         sender_id=sender_id,
         message_id=message_id,
-        idempotency_key=f"{encoded_platform}:{encoded_message}",
+        idempotency_key=f"{quote(platform_id, safe='')}:{encoded_message}",
     )
+
+
+def subject_id_from(platform_id: str, platform_user_id: str) -> str:
+    """Build an encoded opaque subject ID from platform and user IDs."""
+    return f"{quote(platform_id, safe='')}:{quote(platform_user_id, safe='')}"
 
 
 def mark_command_handled(event: AstrMessageEvent) -> None:
@@ -78,6 +81,16 @@ def resolve_event_timezone(
         Configured IANA timezone, or UTC only when no timezone was configured.
     """
     config = context.get_config(umo=event.unified_msg_origin) or {}
+    return _timezone_from_config(config)
+
+
+def resolve_default_timezone(context: Context) -> str:
+    """Read the host default timezone for UMO-less service queries."""
+    config = context.get_config() or {}
+    return _timezone_from_config(config)
+
+
+def _timezone_from_config(config: object) -> str:
     if not isinstance(config, dict):
         raise TypeError("AstrBot session configuration must be a mapping")
     value = config.get("timezone")

@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from time import perf_counter
 from types import MappingProxyType
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -28,6 +29,7 @@ from .models import (
     ExtractionMethod,
     Observation,
     ObservationSaveResult,
+    ProcessingDecision,
     ProcessingStatus,
     SourceKind,
     StateAudit,
@@ -35,6 +37,7 @@ from .models import (
     StateCorrection,
     StateProjection,
 )
+from .observability import NullTelemetry, TelemetrySink
 from .repository import ObservationRepository, StateRepository
 from .resolver import DomainCorrector, DomainProcessor, DomainResolver
 
@@ -71,6 +74,7 @@ class ContextStateEngine:
         processors: Mapping[str, DomainProcessor] | None = None,
         resolvers: Mapping[str, DomainResolver] | None = None,
         correctors: Mapping[str, DomainCorrector] | None = None,
+        telemetry: TelemetrySink | None = None,
     ) -> None:
         """Create an Engine over a repository and clock.
 
@@ -80,6 +84,7 @@ class ContextStateEngine:
             processors: Optional domain-specific Observation processors.
             resolvers: Optional domain-specific state resolvers.
             correctors: Optional domain-specific correction planners.
+            telemetry: Optional privacy-safe structured telemetry sink.
 
         Raises:
             TypeError: If domain processing requires missing repository methods.
@@ -89,6 +94,7 @@ class ContextStateEngine:
         self._processors = dict(processors or {})
         self._resolvers = dict(resolvers or {})
         self._correctors = dict(correctors or {})
+        self._telemetry = telemetry or NullTelemetry()
         if self._processors or self._resolvers or self._correctors:
             required_methods = (
                 "list_active_facts",
@@ -156,52 +162,104 @@ class ContextStateEngine:
             PersistenceError: If the repository cannot persist the Observation.
         """
         self._require_initialized()
-        received_at = self._read_clock()
-        lock = self._subject_locks.setdefault(subject_id, asyncio.Lock())
+        try:
+            received_at = self._read_clock()
+            lock = self._subject_locks.setdefault(subject_id, asyncio.Lock())
 
-        async with lock:
-            self._require_initialized()
-            normalized = self._normalize_observation(
-                subject_id,
-                observation,
-                received_at,
-            )
-            saved = await self._repository.save(normalized)
-            if not saved.created:
-                return saved
+            async with lock:
+                self._require_initialized()
+                normalized = self._normalize_observation(
+                    subject_id,
+                    observation,
+                    received_at,
+                )
+                saved = await self._repository.save(normalized)
+                if not saved.created:
+                    self._telemetry.record(
+                        "observation.duplicate",
+                        subject_id=subject_id,
+                        domain=normalized.domain,
+                        reason_code="idempotency_key",
+                        schema_version=1,
+                    )
+                    return saved
 
-            processor = self._processors.get(normalized.domain)
-            if processor is None:
-                return saved
+                processor = self._processors.get(normalized.domain)
+                if processor is None:
+                    self._telemetry.record(
+                        "observation.accepted",
+                        subject_id=subject_id,
+                        domain=normalized.domain,
+                        reason_code="pending",
+                        schema_version=1,
+                    )
+                    return saved
 
-            active_facts = await self._state_repository.list_active_facts(
-                subject_id,
-                normalized.domain,
+                active_facts = await self._state_repository.list_active_facts(
+                    subject_id,
+                    normalized.domain,
+                )
+                effective_timezone = await self._effective_timezone(
+                    subject_id,
+                    timezone,
+                )
+                decision = processor.process(
+                    normalized,
+                    active_facts,
+                    at=received_at,
+                    timezone=effective_timezone,
+                )
+                await self._state_repository.apply_processing(
+                    normalized.id,
+                    decision,
+                )
+                final_status: ProcessingStatus = (
+                    "processed" if decision is not None else "rejected"
+                )
+                if decision is None:
+                    self._telemetry.record(
+                        "observation.rejected",
+                        subject_id=subject_id,
+                        domain=normalized.domain,
+                        reason_code="ignored_by_processor",
+                        schema_version=1,
+                    )
+                else:
+                    self._telemetry.record(
+                        "observation.accepted",
+                        subject_id=subject_id,
+                        domain=normalized.domain,
+                        reason_code="processed",
+                        schema_version=1,
+                    )
+                    self._record_decision(
+                        subject_id,
+                        normalized.domain,
+                        decision,
+                    )
+                return ObservationSaveResult(
+                    observation=replace(
+                        saved.observation,
+                        processing_status=final_status,
+                    ),
+                    created=True,
+                )
+        except ObservationValidationError:
+            self._telemetry.record(
+                "observation.rejected",
+                subject_id=subject_id,
+                reason_code="validation_error",
+                schema_version=1,
             )
-            effective_timezone = await self._effective_timezone(
-                subject_id,
-                timezone,
+            raise
+        except Exception as exc:
+            self._telemetry.record(
+                "observation.failed",
+                subject_id=subject_id,
+                reason_code=type(exc).__name__,
+                schema_version=1,
             )
-            decision = processor.process(
-                normalized,
-                active_facts,
-                at=received_at,
-                timezone=effective_timezone,
-            )
-            await self._state_repository.apply_processing(
-                normalized.id,
-                decision,
-            )
-            final_status: ProcessingStatus = (
-                "processed" if decision is not None else "rejected"
-            )
-            return ObservationSaveResult(
-                observation=replace(
-                    saved.observation,
-                    processing_status=final_status,
-                ),
-                created=True,
-            )
+            raise
 
     async def resolve(
         self,
@@ -244,30 +302,52 @@ class ContextStateEngine:
                 f"No resolver is registered for domain {normalized_domain!r}"
             )
         target_time = self._normalize_datetime(at, field="at")
-        effective_timezone = await self._effective_timezone(
-            subject_id,
-            timezone,
+        started = perf_counter()
+        try:
+            effective_timezone = await self._effective_timezone(
+                subject_id,
+                timezone,
+            )
+            facts = await self._state_repository.list_active_facts(
+                subject_id,
+                normalized_domain,
+            )
+            exceptions = await self._state_repository.list_active_exceptions(
+                subject_id,
+                normalized_domain,
+            )
+            baselines = await self._state_repository.list_active_baselines(
+                subject_id,
+                normalized_domain,
+            )
+            projection = await resolver.resolve(
+                subject_id,
+                target_time,
+                facts,
+                timezone=effective_timezone,
+                exceptions=exceptions,
+                baselines=baselines,
+            )
+        except Exception as exc:
+            self._telemetry.record(
+                "projection.failed",
+                subject_id=subject_id,
+                domain=normalized_domain,
+                reason_code=type(exc).__name__,
+                duration_ms=(perf_counter() - started) * 1000,
+                schema_version=1,
+            )
+            raise
+        self._telemetry.record(
+            "projection.resolved"
+            if projection.state != "unknown"
+            else "projection.unknown",
+            subject_id=subject_id,
+            domain=normalized_domain,
+            duration_ms=(perf_counter() - started) * 1000,
+            schema_version=1,
         )
-        facts = await self._state_repository.list_active_facts(
-            subject_id,
-            normalized_domain,
-        )
-        exceptions = await self._state_repository.list_active_exceptions(
-            subject_id,
-            normalized_domain,
-        )
-        baselines = await self._state_repository.list_active_baselines(
-            subject_id,
-            normalized_domain,
-        )
-        return await resolver.resolve(
-            subject_id,
-            target_time,
-            facts,
-            timezone=effective_timezone,
-            exceptions=exceptions,
-            baselines=baselines,
-        )
+        return projection
 
     async def get_context(
         self,
@@ -394,6 +474,13 @@ class ContextStateEngine:
             normalized_domain,
             decision,
         )
+        self._telemetry.record(
+            "correction.applied",
+            subject_id=subject_id,
+            domain=normalized_domain,
+            schema_version=1,
+        )
+        self._record_decision(subject_id, normalized_domain, decision)
 
     async def get_history(
         self,
@@ -485,11 +572,18 @@ class ContextStateEngine:
             field="domain",
             max_length=MAX_DOMAIN_LENGTH,
         )
-        return await self._state_repository.confirm_baseline(
+        baseline = await self._state_repository.confirm_baseline(
             subject_id,
             normalized_domain,
             self._read_clock(),
         )
+        self._telemetry.record(
+            "baseline.confirmed",
+            subject_id=subject_id,
+            domain=normalized_domain,
+            schema_version=1,
+        )
+        return baseline
 
     async def reject_baseline(
         self,
@@ -508,11 +602,79 @@ class ContextStateEngine:
             field="domain",
             max_length=MAX_DOMAIN_LENGTH,
         )
-        return await self._state_repository.reject_baseline(
+        rejected = await self._state_repository.reject_baseline(
             subject_id,
             normalized_domain,
             self._read_clock(),
         )
+        self._telemetry.record(
+            "baseline.rejected",
+            subject_id=subject_id,
+            domain=normalized_domain,
+            schema_version=1,
+        )
+        return rejected
+
+    def _record_decision(
+        self,
+        subject_id: str,
+        domain: str,
+        decision: ProcessingDecision,
+    ) -> None:
+        if decision.new_fact is not None:
+            event = (
+                "fact.corrected"
+                if decision.new_fact.source_type == "user_correction"
+                else "fact.created"
+            )
+            self._telemetry.record(
+                event,
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        for _ in decision.superseded_fact_ids:
+            self._telemetry.record(
+                "fact.superseded",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        for _ in decision.revoked_fact_ids:
+            self._telemetry.record(
+                "fact.revoked",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        if decision.new_exception is not None:
+            self._telemetry.record(
+                "exception.created",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        for _ in decision.superseded_exception_ids:
+            self._telemetry.record(
+                "exception.superseded",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        for _ in decision.revoked_exception_ids:
+            self._telemetry.record(
+                "exception.revoked",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
+        if decision.baseline_candidate is not None:
+            self._telemetry.record(
+                "baseline.candidate",
+                subject_id=subject_id,
+                domain=domain,
+                schema_version=1,
+            )
 
     async def _effective_timezone(
         self,

@@ -340,9 +340,10 @@ class SqliteDatabase:
                 parents=True,
                 exist_ok=True,
             )
-        except OSError as exc:
+            await asyncio.to_thread(self._prepare_migration_backup)
+        except (OSError, sqlite3.Error) as exc:
             raise DatabaseInitializationError(
-                f"Unable to create database directory: {self._path.parent}"
+                f"Unable to prepare SQLite database or migration backup: {self._path}"
             ) from exc
 
         connection: aiosqlite.Connection | None = None
@@ -384,6 +385,27 @@ class SqliteDatabase:
         cursor = await connection.execute("PRAGMA journal_mode = WAL")
         await cursor.fetchone()
         await cursor.close()
+
+    def _prepare_migration_backup(self) -> None:
+        if not self._path.exists() or self._path.stat().st_size == 0:
+            return
+        latest_version = self._migrations[-1].version if self._migrations else 0
+        source = sqlite3.connect(self._path)
+        try:
+            row = source.execute("PRAGMA user_version").fetchone()
+            current_version = int(row[0]) if row is not None else 0
+            if current_version >= latest_version:
+                return
+            backup_path = self._path.with_name(
+                f"{self._path.name}.pre-migration-v{current_version}.bak"
+            )
+            destination = sqlite3.connect(backup_path)
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+        finally:
+            source.close()
 
     async def _apply_migrations(
         self,

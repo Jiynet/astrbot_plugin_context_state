@@ -278,6 +278,12 @@ async def test_private_message_observes_injects_and_preserves_model_request(
 
     await call_event_hook(event, EventType.OnLLMRequestEvent, request)
     assert len(request.extra_user_content_parts) == 2
+    telemetry = adapter_plugin.plugin._telemetry
+    assert telemetry is not None
+    assert telemetry.counters["observation.accepted"] == 1
+    assert telemetry.counters["observation.duplicate"] == 1
+    assert telemetry.counters["context.injected"] == 1
+    assert telemetry.counters["context.skipped"] >= 1
 
     assembled = await request.assemble_context()
     assert [part["text"] for part in assembled["content"]] == [

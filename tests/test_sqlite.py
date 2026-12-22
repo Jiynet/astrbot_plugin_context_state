@@ -15,6 +15,7 @@ from data.plugins.astrbot_plugin_context_state.core import (
     SchemaVersionError,
 )
 from data.plugins.astrbot_plugin_context_state.infrastructure.sqlite import (
+    MIGRATIONS,
     Migration,
     SqliteObservationRepository,
 )
@@ -262,3 +263,42 @@ async def test_locked_database_recovers_after_lock_release(tmp_path):
 
     assert scalar(path, "SELECT COUNT(*) FROM observations") == 1
     await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_schema_upgrade_creates_restorable_backup(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    old_repository = SqliteObservationRepository(
+        path,
+        migrations=MIGRATIONS[:2],
+    )
+    await old_repository.initialize()
+    await old_repository.save(make_observation())
+    await old_repository.close()
+
+    upgraded = SqliteObservationRepository(path)
+    await upgraded.initialize()
+
+    backup_path = path.with_name(f"{path.name}.pre-migration-v2.bak")
+    assert backup_path.exists()
+    with sqlite3.connect(backup_path) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert backup.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+        assert (
+            backup.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'state_exceptions'"
+            ).fetchone()[0]
+            == 0
+        )
+    with sqlite3.connect(path) as current:
+        assert current.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert current.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+        assert (
+            current.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'state_exceptions'"
+            ).fetchone()[0]
+            == 1
+        )
+    await upgraded.close()

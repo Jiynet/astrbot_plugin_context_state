@@ -14,6 +14,7 @@ from ...core.delivery import (
     DeliveryInput,
 )
 from ...core.engine import ContextStateEngine
+from ...core.observability import NullTelemetry, TelemetrySink
 from .identity import (
     resolve_effective_timezone,
     resolve_event_identity,
@@ -36,12 +37,14 @@ class AstrBotContextProvider:
         renderer: TemporalContextRenderer,
         *,
         max_context_chars: int,
+        telemetry: TelemetrySink | None = None,
     ) -> None:
         self._engine = engine
         self._context = context
         self._policy = policy
         self._renderer = renderer
         self._max_context_chars = max_context_chars
+        self._telemetry = telemetry or NullTelemetry()
 
     async def inject(
         self,
@@ -57,61 +60,120 @@ class AstrBotContextProvider:
         Returns:
             Whether a temporary content part was appended.
         """
-        if was_command_handled(event) or not self._uses_native_runtime(event):
+        if was_command_handled(event):
+            self._telemetry.record(
+                "context.skipped",
+                domain="temporal",
+                reason_code="command",
+                schema_version=1,
+            )
+            return False
+        if not self._uses_native_runtime(event):
+            self._telemetry.record(
+                "context.skipped",
+                domain="temporal",
+                reason_code="runtime_unsupported",
+                schema_version=1,
+            )
             return False
         identity = resolve_event_identity(event)
         if identity is None:
+            self._telemetry.record(
+                "context.skipped",
+                domain="temporal",
+                reason_code="identity_unavailable",
+                schema_version=1,
+            )
             return False
 
-        timezone = await resolve_effective_timezone(
-            self._engine,
-            identity.subject_id,
-            self._context,
-            event,
-        )
-        async with asyncio.timeout(_ENGINE_TIMEOUT_SECONDS):
-            snapshot = await self._engine.get_context(
+        try:
+            timezone = await resolve_effective_timezone(
+                self._engine,
                 identity.subject_id,
-                domains=["temporal"],
-                timezone=timezone,
+                self._context,
+                event,
             )
-        previous = self._previous_fingerprints(event)
-        decision = self._policy.decide(
-            DeliveryInput(
-                snapshot=snapshot,
-                current_message=event.message_str,
-                runtime_capabilities=frozenset({"extra_user_content_parts"}),
-                char_budget=self._max_context_chars,
-                previous_fingerprints=previous,
-                turn_id=(
-                    str(event.get_extra("turn_id"))
-                    if event.get_extra("turn_id") is not None
-                    else None
-                ),
+            async with asyncio.timeout(_ENGINE_TIMEOUT_SECONDS):
+                snapshot = await self._engine.get_context(
+                    identity.subject_id,
+                    domains=["temporal"],
+                    timezone=timezone,
+                )
+            previous = self._previous_fingerprints(event)
+            decision = self._policy.decide(
+                DeliveryInput(
+                    snapshot=snapshot,
+                    current_message=event.message_str,
+                    runtime_capabilities=frozenset({"extra_user_content_parts"}),
+                    char_budget=self._max_context_chars,
+                    previous_fingerprints=previous,
+                    turn_id=(
+                        str(event.get_extra("turn_id"))
+                        if event.get_extra("turn_id") is not None
+                        else None
+                    ),
+                )
             )
-        )
-        if not decision.should_inject or decision.payload is None:
-            return False
-        rendered = self._renderer.render(
-            decision.payload,
-            self._max_context_chars,
-        )
-        if not rendered:
-            return False
-        if (
-            was_command_handled(event)
-            or resolve_event_identity(event) is None
-            or not self._uses_native_runtime(event)
-        ):
-            return False
+            if not decision.should_inject or decision.payload is None:
+                self._telemetry.record(
+                    "context.skipped",
+                    subject_id=identity.subject_id,
+                    domain="temporal",
+                    reason_code=decision.reason,
+                    schema_version=1,
+                )
+                return False
+            rendered = self._renderer.render(
+                decision.payload,
+                self._max_context_chars,
+            )
+            if not rendered:
+                self._telemetry.record(
+                    "context.skipped",
+                    subject_id=identity.subject_id,
+                    domain="temporal",
+                    reason_code="renderer_or_budget",
+                    schema_version=1,
+                )
+                return False
+            if (
+                was_command_handled(event)
+                or resolve_event_identity(event) is None
+                or not self._uses_native_runtime(event)
+            ):
+                self._telemetry.record(
+                    "context.skipped",
+                    subject_id=identity.subject_id,
+                    domain="temporal",
+                    reason_code="guard_failed",
+                    schema_version=1,
+                )
+                return False
 
-        request.extra_user_content_parts.append(TextPart(text=rendered).mark_as_temp())
-        if decision.fingerprint is not None:
-            event.set_extra(
-                _DELIVERY_FINGERPRINTS_EXTRA_KEY,
-                tuple(sorted(previous | {decision.fingerprint})),
+            request.extra_user_content_parts.append(
+                TextPart(text=rendered).mark_as_temp()
             )
-        return True
+            if decision.fingerprint is not None:
+                event.set_extra(
+                    _DELIVERY_FINGERPRINTS_EXTRA_KEY,
+                    tuple(sorted(previous | {decision.fingerprint})),
+                )
+            self._telemetry.record(
+                "context.injected",
+                subject_id=identity.subject_id,
+                domain="temporal",
+                schema_version=1,
+            )
+            return True
+        except Exception as exc:
+            self._telemetry.record(
+                "context.skipped",
+                subject_id=identity.subject_id,
+                domain="temporal",
+                reason_code=type(exc).__name__,
+                schema_version=1,
+            )
+            raise
 
     def _uses_native_runtime(self, event: AstrMessageEvent) -> bool:
         try:
