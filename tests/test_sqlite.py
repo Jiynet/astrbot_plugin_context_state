@@ -54,7 +54,7 @@ async def test_migrations_are_repeatable_and_data_survives_reopen(tmp_path):
     await repository.initialize()
     await repository.initialize()
 
-    assert scalar(path, "PRAGMA user_version") == 3
+    assert scalar(path, "PRAGMA user_version") == 4
     assert (
         scalar(
             path,
@@ -130,14 +130,14 @@ async def test_failed_migration_rolls_back_schema_and_version(tmp_path):
 async def test_newer_database_schema_is_rejected(tmp_path):
     path = tmp_path / "state.sqlite3"
     with sqlite3.connect(path) as connection:
-        connection.execute("PRAGMA user_version = 4")
+        connection.execute("PRAGMA user_version = 5")
     repository = SqliteObservationRepository(path)
 
     with pytest.raises(SchemaVersionError):
         await repository.initialize()
 
     assert repository.is_initialized is False
-    assert scalar(path, "PRAGMA user_version") == 4
+    assert scalar(path, "PRAGMA user_version") == 5
 
 
 @pytest.mark.asyncio
@@ -275,6 +275,27 @@ async def test_pending_schema_upgrade_creates_restorable_backup(tmp_path):
     await old_repository.initialize()
     await old_repository.save(make_observation())
     await old_repository.close()
+    with sqlite3.connect(path) as legacy:
+        legacy.execute(
+            """
+            INSERT INTO state_facts (
+                id, subject_id, domain, key, value_json, source_type,
+                valid_from, valid_to, created_at, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "fact:legacy",
+                "platform:user-1",
+                "temporal",
+                "sleep",
+                '"sleeping"',
+                "user_expression",
+                "2026-12-21T15:30:00+00:00",
+                "2026-12-22T03:30:00+00:00",
+                "2026-12-21T15:30:00+00:00",
+                "active",
+            ),
+        )
 
     upgraded = SqliteObservationRepository(path)
     await upgraded.initialize()
@@ -292,8 +313,14 @@ async def test_pending_schema_upgrade_creates_restorable_backup(tmp_path):
             == 0
         )
     with sqlite3.connect(path) as current:
-        assert current.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert current.execute("PRAGMA user_version").fetchone()[0] == 4
         assert current.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 1
+        assert (
+            current.execute(
+                "SELECT expiration_basis FROM state_facts WHERE id = 'fact:legacy'"
+            ).fetchone()[0]
+            == "default_ttl"
+        )
         assert (
             current.execute(
                 "SELECT COUNT(*) FROM sqlite_master "

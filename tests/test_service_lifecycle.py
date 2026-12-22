@@ -83,7 +83,7 @@ async def test_service_registers_returns_dto_and_recovers_after_reload(tmp_path)
     assert not hasattr(old_handle, "get_history")
 
     empty = await old_handle.get_context("lark-primary", "user-1", ["temporal"])
-    assert empty["schema_version"] == 1
+    assert empty["schema_version"] == 2
     assert empty["timezone"] == "Asia/Shanghai"
     assert empty["projections"]["temporal"]["state"] == "unknown"
     json.dumps(empty)

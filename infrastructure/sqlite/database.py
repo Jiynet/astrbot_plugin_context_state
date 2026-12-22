@@ -268,6 +268,26 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=4,
+        statements=(
+            """
+            ALTER TABLE state_facts
+            ADD COLUMN expiration_basis TEXT CHECK (
+                expiration_basis IN (
+                    'explicit',
+                    'baseline_schedule',
+                    'default_ttl'
+                )
+            )
+            """,
+            """
+            UPDATE state_facts
+            SET expiration_basis = 'default_ttl'
+            WHERE valid_to IS NOT NULL
+            """,
+        ),
+    ),
 )
 
 

@@ -26,6 +26,7 @@ class DomainProcessor(Protocol):
         observation: Observation,
         active_facts: list[StateFact],
         *,
+        active_exceptions: list[StateException] | None = None,
         at: datetime,
         timezone: str,
     ) -> ProcessingDecision | None:

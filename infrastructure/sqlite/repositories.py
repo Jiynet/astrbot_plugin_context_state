@@ -27,6 +27,7 @@ from ...core.models import (
     BaselineStatus,
     CandidateStatus,
     ExceptionStatus,
+    ExpirationBasis,
     ExtractionMethod,
     FactStatus,
     Observation,
@@ -1098,8 +1099,9 @@ class SqliteObservationRepository:
                 created_at,
                 status,
                 created_by,
-                supersedes_fact_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                supersedes_fact_id,
+                expiration_basis
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fact.id,
@@ -1126,6 +1128,7 @@ class SqliteObservationRepository:
                 fact.status,
                 fact.created_by,
                 fact.supersedes_fact_id,
+                fact.expiration_basis,
             ),
         )
         await cursor.close()
@@ -1384,6 +1387,10 @@ class SqliteObservationRepository:
             status=cast(FactStatus, row["status"]),
             created_by=cast(str | None, row["created_by"]),
             supersedes_fact_id=cast(str | None, row["supersedes_fact_id"]),
+            expiration_basis=cast(
+                ExpirationBasis | None,
+                row["expiration_basis"],
+            ),
         )
 
     @staticmethod

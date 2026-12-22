@@ -38,6 +38,11 @@ _BASIS_LABELS = {
     "baseline": "用户确认的长期基线推导（不代表现实已确认）",
     "inference": "基于规则的推导",
 }
+_EXPIRATION_BASIS_LABELS = {
+    "explicit": "用户明确给出的结束时间",
+    "baseline_schedule": "由已确认的长期作息推导",
+    "default_ttl": "系统自动过期上限",
+}
 _ACTION_LABELS = {
     "created": "创建",
     "superseded": "覆盖",
@@ -219,8 +224,11 @@ class StatusCommandHandler:
         projection: StateProjection,
         timezone: str,
     ) -> list[str]:
+        status_label = (
+            "预期状态" if projection.basis in {"baseline", "inference"} else "当前状态"
+        )
         lines = [
-            f"当前状态：{projection.state}",
+            f"{status_label}：{projection.state}",
             (
                 "状态维度："
                 + (
@@ -239,6 +247,29 @@ class StatusCommandHandler:
             lines.append(
                 f"有效期至：{cls._format_time(projection.valid_until, timezone)}"
             )
+        primary_claim = next(
+            (
+                claim
+                for claim in projection.claims
+                if claim.state == projection.state and claim.basis == projection.basis
+            ),
+            None,
+        )
+        if primary_claim is not None and primary_claim.expiration_basis is not None:
+            lines.append(
+                "有效期性质："
+                + _EXPIRATION_BASIS_LABELS.get(
+                    primary_claim.expiration_basis,
+                    "未知",
+                )
+            )
+            if primary_claim.expiration_basis != "explicit":
+                lines.append("结束时间：未确认")
+            if (
+                projection.state == "sleeping"
+                and primary_claim.expiration_basis == "default_ttl"
+            ):
+                lines.append("起床时间：未知")
         if projection.uncertainty:
             lines.append(f"不确定性：{projection.uncertainty}")
         return lines

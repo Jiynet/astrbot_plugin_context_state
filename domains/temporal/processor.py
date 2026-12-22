@@ -22,9 +22,11 @@ from .models import (
     SLEEP_DIMENSION,
     SLEEP_MAX_DURATION,
     SLEEP_STARTED,
+    STATE_CORRECTION_OBSERVED,
     WORK_DIMENSION,
     WORK_ENDED,
     WORK_STARTED,
+    allowed_correction_scopes,
     require_timezone,
 )
 from .policies import evening_bounds, local_day_bounds
@@ -40,6 +42,7 @@ class TemporalDomainProcessor:
         observation: Observation,
         active_facts: list[StateFact],
         *,
+        active_exceptions: list[StateException] | None = None,
         at: datetime,
         timezone: str,
     ) -> ProcessingDecision | None:
@@ -66,6 +69,7 @@ class TemporalDomainProcessor:
             WORK_ENDED,
             EXCEPTION_CREATED,
             BASELINE_CANDIDATE_REQUESTED,
+            STATE_CORRECTION_OBSERVED,
         }:
             return None
 
@@ -86,6 +90,15 @@ class TemporalDomainProcessor:
         if observation.observation_type == BASELINE_CANDIDATE_REQUESTED:
             return self._process_baseline_candidate(
                 observation,
+                processing_at=processing_at,
+                timezone=timezone,
+            )
+        if observation.observation_type == STATE_CORRECTION_OBSERVED:
+            return self._process_observed_correction(
+                observation,
+                active_facts,
+                active_exceptions or [],
+                event_at=event_at,
                 processing_at=processing_at,
                 timezone=timezone,
             )
@@ -131,6 +144,7 @@ class TemporalDomainProcessor:
                 status="active",
                 created_by="user",
                 supersedes_fact_id=conflicts[-1].id if conflicts else None,
+                expiration_basis="default_ttl",
             )
             audits.append(
                 StateAudit(
@@ -229,6 +243,141 @@ class TemporalDomainProcessor:
             new_exception=exception,
             audit_entries=(audit,),
         )
+
+    @staticmethod
+    def _process_observed_correction(
+        observation: Observation,
+        active_facts: list[StateFact],
+        active_exceptions: list[StateException],
+        *,
+        event_at: datetime,
+        processing_at: datetime,
+        timezone: str,
+    ) -> ProcessingDecision:
+        correction_data = observation.payload.get("correction")
+        if not isinstance(correction_data, dict):
+            raise TemporalRuleError("Correction observation payload is invalid")
+        key = correction_data.get("key")
+        value = correction_data.get("value")
+        scope = correction_data.get("scope")
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TemporalRuleError(
+                "Correction observation key and value must be strings"
+            )
+        valid_scopes = allowed_correction_scopes(key, value)
+        if (
+            not isinstance(scope, str)
+            or valid_scopes is None
+            or scope not in valid_scopes
+        ):
+            raise TemporalRuleError("Unsupported Temporal correction target or scope")
+
+        if scope == "local_day":
+            window_start, window_end = local_day_bounds(event_at, timezone)
+        elif scope == "evening":
+            window_start, window_end = evening_bounds(event_at, timezone)
+        else:
+            window_start = event_at
+            window_end = event_at
+
+        matching_facts = sorted(
+            (
+                fact
+                for fact in active_facts
+                if fact.subject_id == observation.subject_id
+                and fact.domain == DOMAIN
+                and fact.status == "active"
+                and fact.key == key
+                and fact.value == value
+                and TemporalDomainProcessor._matches_scope(
+                    fact.valid_from,
+                    fact.valid_to,
+                    window_start,
+                    window_end,
+                )
+            ),
+            key=lambda fact: (fact.created_at, fact.id),
+        )
+        matching_exceptions = sorted(
+            (
+                exception
+                for exception in active_exceptions
+                if exception.subject_id == observation.subject_id
+                and exception.domain == DOMAIN
+                and exception.status == "active"
+                and exception.key == key
+                and exception.value == value
+                and TemporalDomainProcessor._matches_scope(
+                    exception.valid_from,
+                    exception.valid_to,
+                    window_start,
+                    window_end,
+                )
+            ),
+            key=lambda exception: (exception.created_at, exception.id),
+        )
+
+        reason = f"Explicit user correction retracts {key}={value} ({scope})"
+        audits: list[StateAudit] = []
+        for fact in matching_facts:
+            superseded = replace(fact, status="superseded")
+            audits.append(
+                StateAudit(
+                    id=f"audit:{observation.id}:fact-corrected:{fact.id}",
+                    subject_id=fact.subject_id,
+                    domain=DOMAIN,
+                    object_type="state_fact",
+                    object_id=fact.id,
+                    action="corrected",
+                    before=fact.to_dict(),
+                    after=superseded.to_dict(),
+                    reason=reason,
+                    source_observation_id=observation.id,
+                    actor="user",
+                    occurred_at=processing_at,
+                    effective_at=event_at,
+                )
+            )
+        for exception in matching_exceptions:
+            superseded_exception = replace(exception, status="superseded")
+            audits.append(
+                StateAudit(
+                    id=f"audit:{observation.id}:exception-corrected:{exception.id}",
+                    subject_id=exception.subject_id,
+                    domain=DOMAIN,
+                    object_type="state_exception",
+                    object_id=exception.id,
+                    action="corrected",
+                    before=exception.to_dict(),
+                    after=superseded_exception.to_dict(),
+                    reason=reason,
+                    source_observation_id=observation.id,
+                    actor="user",
+                    occurred_at=processing_at,
+                    effective_at=event_at,
+                )
+            )
+
+        return ProcessingDecision(
+            superseded_fact_ids=tuple(fact.id for fact in matching_facts),
+            superseded_exception_ids=tuple(
+                exception.id for exception in matching_exceptions
+            ),
+            audit_entries=tuple(audits),
+        )
+
+    @staticmethod
+    def _matches_scope(
+        valid_from: datetime,
+        valid_to: datetime | None,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> bool:
+        if window_start == window_end:
+            return valid_from <= window_start and (
+                valid_to is None or window_start < valid_to
+            )
+        return valid_from < window_end and (valid_to is None or valid_to > window_start)
 
     @staticmethod
     def _process_baseline_candidate(

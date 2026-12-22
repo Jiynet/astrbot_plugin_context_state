@@ -76,6 +76,8 @@ FactStatus = Literal["active", "superseded", "revoked"]
 BaselineStatus = Literal["active", "superseded", "revoked"]
 ExceptionStatus = Literal["active", "superseded", "revoked"]
 CandidateStatus = Literal["pending", "confirmed", "rejected", "expired"]
+AssertionKind = Literal["observed", "expected", "unknown"]
+ExpirationBasis = Literal["explicit", "baseline_schedule", "default_ttl"]
 AuditAction = Literal[
     "created",
     "superseded",
@@ -111,6 +113,7 @@ class StateFact:
         status: Business lifecycle state, independent of time expiry.
         created_by: Actor or rule that created the fact.
         supersedes_fact_id: Previous fact replaced by this fact.
+        expiration_basis: Why ``valid_to`` has its value, when known.
     """
 
     id: str
@@ -127,6 +130,7 @@ class StateFact:
     status: FactStatus
     created_by: str | None = None
     supersedes_fact_id: str | None = None
+    expiration_basis: ExpirationBasis | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-compatible representation."""
@@ -145,6 +149,7 @@ class StateFact:
             "status": self.status,
             "created_by": self.created_by,
             "supersedes_fact_id": self.supersedes_fact_id,
+            "expiration_basis": self.expiration_basis,
         }
 
 
@@ -313,8 +318,55 @@ class ProcessingDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class StateClaim:
+    """One dimension-level projection claim with explicit epistemic provenance.
+
+    Attributes:
+        key: Dimension or attribute key.
+        state: State label for this dimension.
+        attribute_value: Value exposed for the dimension attribute.
+        assertion_kind: Whether the claim is observed, expected, or unknown.
+        basis: Domain-defined evidence category.
+        valid_until: Exclusive reality-time end for this claim.
+        expiration_basis: Why ``valid_until`` has its value, when known.
+        evidence_ids: Sources supporting this claim.
+        uncertainty: Optional explanation of what remains unconfirmed.
+    """
+
+    key: str
+    state: Any
+    attribute_value: Any
+    assertion_kind: AssertionKind
+    basis: str | None = None
+    valid_until: datetime | None = None
+    expiration_basis: ExpirationBasis | None = None
+    evidence_ids: tuple[str, ...] = ()
+    uncertainty: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "key": self.key,
+            "state": self.state,
+            "attribute_value": self.attribute_value,
+            "assertion_kind": self.assertion_kind,
+            "basis": self.basis,
+            "valid_until": _datetime_to_dict(self.valid_until),
+            "expiration_basis": self.expiration_basis,
+            "evidence_ids": list(self.evidence_ids),
+            "uncertainty": self.uncertainty,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StateProjection:
-    """A read-only state calculation for one subject and domain."""
+    """A read-only state calculation for one subject and domain.
+
+    Attributes:
+        state: Primary state label for backwards-compatible top-level readers.
+        attributes: Flattened attribute values for backwards-compatible readers.
+        claims: Dimension-level claims that preserve observed/expected semantics.
+    """
 
     subject_id: str
     domain: str
@@ -329,6 +381,7 @@ class StateProjection:
     reason: str | None = None
     state_version: int | None = None
     context_version: int | None = None
+    claims: tuple[StateClaim, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-compatible representation."""
@@ -346,6 +399,7 @@ class StateProjection:
             "reason": self.reason,
             "state_version": self.state_version,
             "context_version": self.context_version,
+            "claims": [claim.to_dict() for claim in self.claims],
         }
 
 
@@ -362,7 +416,7 @@ class ContextSnapshot:
     context_version: int = 0
     timezone_source: str = "caller"
     stale: bool = False
-    schema_version: int = 1
+    schema_version: int = 2
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-compatible representation."""

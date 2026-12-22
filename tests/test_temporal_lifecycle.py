@@ -146,8 +146,11 @@ async def test_baseline_candidate_requires_confirmation_and_versions(tmp_path):
         datetime(2026, 12, 21, 2, 0, tzinfo=UTC),
         timezone="Asia/Shanghai",
     )
-    assert inferred.state == "working"
+    assert inferred.state == "scheduled_work"
+    assert inferred.attributes == {"work": "scheduled"}
     assert inferred.basis == "baseline"
+    assert inferred.claims[0].assertion_kind == "expected"
+    assert inferred.claims[0].expiration_basis == "baseline_schedule"
     assert inferred.uncertainty is not None
     assert "actual activity is not confirmed" in inferred.uncertainty
 
@@ -196,7 +199,7 @@ async def test_baseline_candidate_requires_confirmation_and_versions(tmp_path):
         timezone="Asia/Shanghai",
     )
     assert before_new_start.state == "unknown"
-    assert after_new_start.state == "working"
+    assert after_new_start.state == "scheduled_work"
 
     deviation = extract(
         "我醒了",
@@ -250,6 +253,8 @@ async def test_exception_overrides_baseline_until_local_day_expiry(tmp_path):
     assert on_leave.state == "off"
     assert on_leave.basis == "exception"
     assert on_leave.attributes == {"availability": "off"}
+    assert on_leave.claims[0].assertion_kind == "observed"
+    assert on_leave.claims[0].expiration_basis == "explicit"
 
     next_day = await engine.resolve(
         subject,
@@ -257,9 +262,9 @@ async def test_exception_overrides_baseline_until_local_day_expiry(tmp_path):
         datetime(2026, 12, 22, 2, 0, tzinfo=UTC),
         timezone="Asia/Shanghai",
     )
-    assert next_day.state == "working"
+    assert next_day.state == "scheduled_work"
     assert next_day.basis == "baseline"
-    assert next_day.attributes == {"work": "working"}
+    assert next_day.attributes == {"work": "scheduled"}
     await engine.close()
 
 
@@ -425,4 +430,73 @@ async def test_correction_transaction_rolls_back_on_fact_failure(tmp_path):
 
     assert (await repository.list_active_facts(subject, DOMAIN))[0].id == old_fact.id
     assert scalar(path, "SELECT COUNT(*) FROM state_audits") == audit_count
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_observed_retraction_supersedes_matching_exception_without_opposite_fact(
+    tmp_path,
+):
+    path = tmp_path / "state.sqlite3"
+    clock = MutableClock(datetime(2026, 12, 21, 2, 0, tzinfo=UTC))
+    engine, repository = make_engine(path, clock)
+    await engine.initialize()
+    subject = "platform:user-1"
+
+    leave = extract("今天请假", observation_id="leave")
+    assert leave is not None
+    await engine.observe(subject, leave, timezone="Asia/Shanghai")
+    assert len(await repository.list_active_exceptions(subject, DOMAIN)) == 1
+
+    correction = extract(
+        "我之前说今天请假，其实没有",
+        observation_id="retract-leave",
+    )
+    assert correction is not None
+    result = await engine.observe(
+        subject,
+        correction,
+        timezone="Asia/Shanghai",
+    )
+
+    assert result.observation.processing_status == "processed"
+    assert await repository.list_active_exceptions(subject, DOMAIN) == []
+    assert await repository.list_active_facts(subject, DOMAIN) == []
+    assert (
+        scalar(
+            path,
+            "SELECT status FROM state_exceptions WHERE id = 'exception:leave'",
+        )
+        == "superseded"
+    )
+    assert (
+        scalar(
+            path,
+            "SELECT COUNT(*) FROM state_audits "
+            "WHERE action = 'corrected' AND object_type = 'state_exception'",
+        )
+        == 1
+    )
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_evening_overtime_can_be_retracted_before_its_start(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    clock = MutableClock(datetime(2026, 12, 21, 2, 0, tzinfo=UTC))
+    engine, repository = make_engine(path, clock)
+    await engine.initialize()
+    subject = "platform:user-1"
+
+    overtime = extract("今晚加班", observation_id="overtime")
+    assert overtime is not None
+    await engine.observe(subject, overtime, timezone="Asia/Shanghai")
+    assert len(await repository.list_active_exceptions(subject, DOMAIN)) == 1
+
+    correction = extract("我今晚不加班了", observation_id="retract-overtime")
+    assert correction is not None
+    await engine.observe(subject, correction, timezone="Asia/Shanghai")
+
+    assert await repository.list_active_exceptions(subject, DOMAIN) == []
+    assert await repository.list_active_facts(subject, DOMAIN) == []
     await engine.close()

@@ -35,6 +35,7 @@ def make_fact(
         created_at=created_at or valid_from,
         status="active",
         created_by="user",
+        expiration_basis="default_ttl" if valid_to is not None else None,
     )
 
 
@@ -130,6 +131,14 @@ async def test_resolver_preserves_multiple_dimensions_and_chooses_latest_state()
     assert projection.attributes == {"sleep": "awake", "work": "working"}
     assert projection.evidence_ids == ("working",)
     assert projection.valid_until == working.valid_to
+    assert {claim.key: claim.assertion_kind for claim in projection.claims} == {
+        "sleep": "observed",
+        "work": "observed",
+    }
+    assert all(
+        claim.expiration_basis == "default_ttl"
+        for claim in projection.claims
+    )
 
 
 @pytest.mark.asyncio

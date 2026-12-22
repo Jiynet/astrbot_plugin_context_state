@@ -271,8 +271,11 @@ async def test_private_message_observes_injects_and_preserves_model_request(
     assert isinstance(injected, TextPart)
     assert injected._no_save is True
     assert "[Temporal Context]" in injected.text
-    assert "Current state: sleeping" in injected.text
-    assert "Basis: explicit user fact" in injected.text
+    assert "Observed State:" in injected.text
+    assert "State: sleeping" in injected.text
+    assert "Basis: explicit_user_fact" in injected.text
+    assert "Expiration basis: default_ttl" in injected.text
+    assert "Wake-up time: unknown" in injected.text
     assert "Timezone: Asia/Shanghai" in injected.text
     assert "我睡了" not in injected.text
 
@@ -368,7 +371,8 @@ async def test_scope_identity_runtime_and_unrelated_message_guards(adapter_plugi
     second_request = ProviderRequest(prompt=second_user.message_str)
     await adapter_plugin.plugin.inject_context(second_user, second_request)
     assert len(second_request.extra_user_content_parts) == 1
-    assert "Current state: unknown" in second_request.extra_user_content_parts[0].text
+    assert "State Status:" in second_request.extra_user_content_parts[0].text
+    assert "State: unknown" in second_request.extra_user_content_parts[0].text
     assert "sleeping" not in second_request.extra_user_content_parts[0].text
 
     unrelated = make_event("你好", message_id="unrelated")
@@ -490,7 +494,7 @@ async def test_restart_preserves_state_and_resumes_injection(adapter_plugin):
         )
         assert len(request.extra_user_content_parts) == 1
         assert (
-            "Current state: sleeping"
+            "State: sleeping"
             in request.extra_user_content_parts[0].text
         )
     finally:
@@ -580,7 +584,8 @@ async def test_baseline_proposal_confirm_reject_commands(adapter_plugin):
     status_after = make_event("状态", message_id="status-after-confirm")
     await invoke_message_handlers(status_after, adapter_plugin.config)
     after_text = status_after.get_result().get_plain_text()
-    assert "当前状态：working" in after_text
+    assert "预期状态：scheduled_work" in after_text
+    assert "work=scheduled" in after_text
     assert "长期基线推导" in after_text
     assert "不确定性：" in after_text
 

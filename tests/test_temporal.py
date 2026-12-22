@@ -68,7 +68,7 @@ def rows(
         return connection.execute(sql, parameters).fetchall()
 
 
-def test_extractor_matches_only_explicit_phrases():
+def test_extractor_matches_explicit_events_and_rejects_ambiguous_text():
     extractor = TemporalExtractor()
 
     sleep = extractor.extract(
@@ -155,6 +155,7 @@ async def test_sleep_awake_chain_persists_facts_audits_and_snapshot(tmp_path):
     assert sleep_fact.value == "sleeping"
     assert sleep_fact.valid_from == sleep_time
     assert sleep_fact.valid_to == sleep_time + timedelta(hours=12)
+    assert sleep_fact.expiration_basis == "default_ttl"
 
     duplicate = await engine.observe(
         subject_id,
@@ -240,7 +241,7 @@ async def test_sleep_awake_chain_persists_facts_audits_and_snapshot(tmp_path):
     assert list(snapshot.projections) == [DOMAIN]
     assert snapshot.projections[DOMAIN].state == "awake"
     assert snapshot.timezone == "Asia/Shanghai"
-    assert snapshot.schema_version == 1
+    assert snapshot.schema_version == 2
     serialized = snapshot.to_dict()
     assert serialized["projections"][DOMAIN]["state"] == "awake"
     json.dumps(serialized)
@@ -288,8 +289,7 @@ async def test_expired_sleep_fact_returns_unknown_without_inferring_awake(tmp_pa
     assert expired.attributes == {}
     assert expired.evidence_ids == ()
     assert (
-        expired.uncertainty
-        == "No currently valid explicit or confirmed Temporal state"
+        expired.uncertainty == "No currently valid explicit or confirmed Temporal state"
     )
     assert scalar(path, "SELECT COUNT(*) FROM state_facts") == 1
     assert (
@@ -369,7 +369,15 @@ async def test_work_end_supersedes_work_without_inferring_off(tmp_path):
 class RaisingProcessor:
     domain = DOMAIN
 
-    def process(self, observation, active_facts, *, at, timezone):
+    def process(
+        self,
+        observation,
+        active_facts,
+        *,
+        active_exceptions=None,
+        at,
+        timezone,
+    ):
         raise RuntimeError("domain processing failed")
 
 

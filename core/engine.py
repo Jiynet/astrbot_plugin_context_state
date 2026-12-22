@@ -199,6 +199,10 @@ class ContextStateEngine:
                     subject_id,
                     normalized.domain,
                 )
+                active_exceptions = await self._state_repository.list_active_exceptions(
+                    subject_id,
+                    normalized.domain,
+                )
                 effective_timezone = await self._effective_timezone(
                     subject_id,
                     timezone,
@@ -206,6 +210,7 @@ class ContextStateEngine:
                 decision = processor.process(
                     normalized,
                     active_facts,
+                    active_exceptions=active_exceptions,
                     at=received_at,
                     timezone=effective_timezone,
                 )

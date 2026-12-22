@@ -8,28 +8,34 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ...core.models import (
+    AssertionKind,
+    ExpirationBasis,
     StateBaseline,
+    StateClaim,
     StateException,
     StateFact,
     StateProjection,
     immutable_mapping,
 )
 from .errors import TemporalRuleError
-from .models import DOMAIN, require_timezone
+from .models import DOMAIN, SCHEDULED_WORK, require_timezone
 from .policies import baseline_schedule_contains
 
 
 @dataclass(frozen=True, slots=True)
 class _Candidate:
     key: str
-    value: Any
+    state_value: Any
+    attribute_value: Any
     priority: int
     basis: str
+    assertion_kind: AssertionKind
     effective_from: datetime
     created_at: datetime
     id: str
     confidence: float | None
     valid_until: datetime | None
+    expiration_basis: ExpirationBasis | None
     uncertainty: str | None
     reason: str
 
@@ -71,14 +77,17 @@ class TemporalResolver:
             candidates.append(
                 _Candidate(
                     key=fact.key,
-                    value=fact.value,
+                    state_value=fact.value,
+                    attribute_value=fact.value,
                     priority=1 if is_correction else 2,
                     basis="correction" if is_correction else "explicit_fact",
+                    assertion_kind="observed",
                     effective_from=fact.valid_from,
                     created_at=fact.created_at,
                     id=fact.id,
                     confidence=fact.confidence,
                     valid_until=fact.valid_to,
+                    expiration_basis=fact.expiration_basis,
                     uncertainty=("Explicit user correction" if is_correction else None),
                     reason=(
                         f"User correction {fact.id} sets {fact.key}={fact.value}"
@@ -95,14 +104,17 @@ class TemporalResolver:
             candidates.append(
                 _Candidate(
                     key=exception.key,
-                    value=exception.value,
+                    state_value=exception.value,
+                    attribute_value=exception.value,
                     priority=2,
                     basis="exception",
+                    assertion_kind="observed",
                     effective_from=exception.valid_from,
                     created_at=exception.created_at,
                     id=exception.id,
                     confidence=None,
                     valid_until=exception.valid_to,
+                    expiration_basis="explicit",
                     uncertainty=None,
                     reason=(
                         f"Temporary exception {exception.id} sets "
@@ -114,11 +126,11 @@ class TemporalResolver:
         baseline_error: str | None = None
         work_covered = any(candidate.key == "work" for candidate in candidates)
         unavailable = any(
-            candidate.key == "availability" and candidate.value == "off"
+            candidate.key == "availability" and candidate.attribute_value == "off"
             for candidate in candidates
         )
         sleeping = any(
-            candidate.key == "sleep" and candidate.value == "sleeping"
+            candidate.key == "sleep" and candidate.attribute_value == "sleeping"
             for candidate in candidates
         )
         if not work_covered and not unavailable and not sleeping:
@@ -139,14 +151,17 @@ class TemporalResolver:
                 candidates.append(
                     _Candidate(
                         key="work",
-                        value="working",
+                        state_value=SCHEDULED_WORK,
+                        attribute_value="scheduled",
                         priority=3,
                         basis="baseline",
+                        assertion_kind="expected",
                         effective_from=interval_start,
                         created_at=baseline.confirmed_at or baseline.valid_from,
                         id=baseline.id,
                         confidence=None,
                         valid_until=interval_end,
+                        expiration_basis="baseline_schedule",
                         uncertainty=(
                             "Derived from a confirmed work schedule; "
                             "actual activity is not confirmed"
@@ -185,6 +200,7 @@ class TemporalResolver:
         selected: dict[str, _Candidate] = {}
         attributes: dict[str, Any] = {}
         conflict_ids: list[str] = []
+        claims: list[StateClaim] = []
         for key, key_candidates in sorted(by_key.items()):
             highest_priority = min(candidate.priority for candidate in key_candidates)
             top = [
@@ -192,10 +208,24 @@ class TemporalResolver:
                 for candidate in key_candidates
                 if candidate.priority == highest_priority
             ]
-            tokens = {self._value_token(candidate.value) for candidate in top}
+            tokens = {self._value_token(candidate.attribute_value) for candidate in top}
             if len(tokens) > 1:
                 attributes[key] = "unknown"
-                conflict_ids.extend(candidate.id for candidate in top)
+                ids = tuple(sorted(candidate.id for candidate in top))
+                conflict_ids.extend(ids)
+                claims.append(
+                    StateClaim(
+                        key=key,
+                        state="unknown",
+                        attribute_value="unknown",
+                        assertion_kind="unknown",
+                        basis="conflict",
+                        uncertainty=(
+                            "Conflicting explicit Temporal sources are valid together"
+                        ),
+                        evidence_ids=ids,
+                    )
+                )
                 continue
             chosen = max(
                 top,
@@ -206,7 +236,36 @@ class TemporalResolver:
                 ),
             )
             selected[key] = chosen
-            attributes[key] = chosen.value
+            if isinstance(chosen.state_value, str):
+                attributes[key] = chosen.attribute_value
+                claims.append(
+                    StateClaim(
+                        key=key,
+                        state=chosen.state_value,
+                        attribute_value=chosen.attribute_value,
+                        assertion_kind=chosen.assertion_kind,
+                        basis=chosen.basis,
+                        valid_until=chosen.valid_until,
+                        expiration_basis=chosen.expiration_basis,
+                        evidence_ids=(chosen.id,),
+                        uncertainty=chosen.uncertainty,
+                    )
+                )
+            else:
+                attributes[key] = "unknown"
+                claims.append(
+                    StateClaim(
+                        key=key,
+                        state="unknown",
+                        attribute_value="unknown",
+                        assertion_kind="unknown",
+                        basis=chosen.basis,
+                        evidence_ids=(chosen.id,),
+                        uncertainty=(
+                            "Selected Temporal source has an unsupported value"
+                        ),
+                    )
+                )
 
         if conflict_ids:
             return StateProjection(
@@ -219,6 +278,7 @@ class TemporalResolver:
                 basis="conflict",
                 reason="Multiple same-priority sources disagree within one dimension",
                 evidence_ids=tuple(sorted(conflict_ids)),
+                claims=tuple(sorted(claims, key=lambda claim: claim.key)),
             )
 
         primary = max(
@@ -229,7 +289,7 @@ class TemporalResolver:
                 candidate.id,
             ),
         )
-        if not isinstance(primary.value, str):
+        if not isinstance(primary.state_value, str):
             return StateProjection(
                 subject_id=subject_id,
                 domain=DOMAIN,
@@ -240,12 +300,13 @@ class TemporalResolver:
                 basis=primary.basis,
                 reason=f"Source {primary.id} does not contain a state string",
                 evidence_ids=(primary.id,),
+                claims=tuple(sorted(claims, key=lambda claim: claim.key)),
             )
 
         return StateProjection(
             subject_id=subject_id,
             domain=DOMAIN,
-            state=primary.value,
+            state=primary.state_value,
             attributes=immutable_mapping(attributes),
             confidence=primary.confidence,
             evidence_ids=(primary.id,),
@@ -254,6 +315,7 @@ class TemporalResolver:
             uncertainty=primary.uncertainty,
             basis=primary.basis,
             reason=primary.reason,
+            claims=tuple(sorted(claims, key=lambda claim: claim.key)),
         )
 
     @staticmethod

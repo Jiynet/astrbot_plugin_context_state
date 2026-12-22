@@ -5,6 +5,7 @@
 ## 能力
 
 - 从私聊明确短语提取睡眠、清醒和工作状态事件；
+- 通过候选召回与确定性语义解析区分事实、计划、否定、疑问和纠正；
 - 支持当天 Exception、长期 Baseline 版本和显式确认流程；
 - 将 Observation、Fact 与 Audit 持久化到插件数据目录下的 SQLite；
 - 支持状态修正、撤销和历史查询；
@@ -34,6 +35,9 @@ data/plugin_data/astrbot_plugin_context_state/context_state.sqlite3
 ```
 
 临时状态卡通过 `.mark_as_temp()` 注入当前请求，不会进入后续恢复的持久对话历史。
+
+Observe 识别规则、控制集指标和可选 LLM 接口约束见
+[Temporal Observe 识别规则与评估](docs/temporal-observe-recognition.md)。
 
 Schema 升级前会在同目录生成 `context_state.sqlite3.pre-migration-vN.bak` 备份。
 

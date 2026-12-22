@@ -202,6 +202,7 @@ class TemporalCorrector:
             supersedes_fact_id=(
                 conflicting_facts[-1].id if conflicting_facts else None
             ),
+            expiration_basis="default_ttl",
         )
         audits: list[StateAudit] = [
             StateAudit(

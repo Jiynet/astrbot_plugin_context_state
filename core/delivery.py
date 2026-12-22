@@ -169,6 +169,23 @@ def _fingerprint(snapshot: ContextSnapshot) -> str:
                 else None
             ),
             "uncertainty": projection.uncertainty,
+            "claims": [
+                {
+                    "key": claim.key,
+                    "state": claim.state,
+                    "attribute_value": claim.attribute_value,
+                    "assertion_kind": claim.assertion_kind,
+                    "basis": claim.basis,
+                    "valid_until": (
+                        claim.valid_until.isoformat()
+                        if claim.valid_until is not None
+                        else None
+                    ),
+                    "expiration_basis": claim.expiration_basis,
+                    "uncertainty": claim.uncertainty,
+                }
+                for claim in projection.claims
+            ],
         }
         for domain, projection in sorted(snapshot.projections.items())
     }

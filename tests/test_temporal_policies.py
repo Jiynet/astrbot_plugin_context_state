@@ -65,8 +65,11 @@ async def test_night_shift_baseline_crosses_local_midnight():
         baselines=[schedule],
     )
 
-    assert during_shift.state == "working"
+    assert during_shift.state == "scheduled_work"
     assert during_shift.basis == "baseline"
+    assert during_shift.attributes == {"work": "scheduled"}
+    assert during_shift.claims[0].assertion_kind == "expected"
+    assert during_shift.claims[0].expiration_basis == "baseline_schedule"
     assert during_shift.valid_until == datetime(2026, 12, 21, 22, 0, tzinfo=UTC)
     assert after_shift.state == "unknown"
 
