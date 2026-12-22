@@ -553,6 +553,79 @@ async def test_disabled_config_avoids_storage_and_reports_unavailable(tmp_path):
     await plugin.terminate()
 
 
+@pytest.mark.asyncio
+async def test_baseline_proposal_confirm_reject_commands(adapter_plugin):
+    proposal = make_event("以后改成 9 点上班", message_id="baseline-1")
+    await invoke_observer(proposal, adapter_plugin.config)
+
+    status_event = make_event("状态", message_id="status-before-confirm")
+    await invoke_message_handlers(status_event, adapter_plugin.config)
+    before_text = status_event.get_result().get_plain_text()
+    assert "待确认长期作息" in before_text
+    assert "周一至周五 09:00-18:00" in before_text
+    assert "/状态 确认" in before_text
+
+    confirm_event = make_event("状态 确认", message_id="confirm-1")
+    await invoke_message_handlers(confirm_event, adapter_plugin.config)
+    confirm_text = confirm_event.get_result().get_plain_text()
+    assert "已确认长期作息第 1 版" in confirm_text
+
+    adapter_plugin.clock.current = datetime(2026, 12, 22, 2, 0, tzinfo=UTC)
+    status_after = make_event("状态", message_id="status-after-confirm")
+    await invoke_message_handlers(status_after, adapter_plugin.config)
+    after_text = status_after.get_result().get_plain_text()
+    assert "当前状态：working" in after_text
+    assert "长期基线推导" in after_text
+    assert "不确定性：" in after_text
+
+    second_proposal = make_event("以后改成 10 点上班", message_id="baseline-2")
+    await invoke_observer(second_proposal, adapter_plugin.config)
+    reject_event = make_event("状态 拒绝", message_id="reject-1")
+    await invoke_message_handlers(reject_event, adapter_plugin.config)
+    assert "已拒绝" in reject_event.get_result().get_plain_text()
+    assert (
+        scalar(adapter_plugin.db_path, "SELECT COUNT(*) FROM state_baselines")
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_correction_history_revoke_and_timezone_commands(adapter_plugin):
+    sleep_event = make_event("我睡了", message_id="sleep-correction-1")
+    await invoke_observer(sleep_event, adapter_plugin.config)
+
+    correction_event = make_event("状态 修正 清醒", message_id="correct-1")
+    await invoke_message_handlers(correction_event, adapter_plugin.config)
+    assert "已应用状态修正" in correction_event.get_result().get_plain_text()
+
+    status_event = make_event("状态", message_id="status-corrected")
+    await invoke_message_handlers(status_event, adapter_plugin.config)
+    corrected_text = status_event.get_result().get_plain_text()
+    assert "当前状态：awake" in corrected_text
+    assert "依据：用户主动修正" in corrected_text
+
+    history_event = make_event("状态 历史", message_id="history-1")
+    await invoke_message_handlers(history_event, adapter_plugin.config)
+    history_text = history_event.get_result().get_plain_text()
+    assert "最近状态历史" in history_text
+    assert "修正状态事实" in history_text
+
+    timezone_event = make_event("状态 时区 Asia/Tokyo", message_id="timezone-1")
+    await invoke_message_handlers(timezone_event, adapter_plugin.config)
+    assert "已保存时区：Asia/Tokyo" in timezone_event.get_result().get_plain_text()
+    timezone_status = make_event("状态", message_id="status-timezone")
+    await invoke_message_handlers(timezone_status, adapter_plugin.config)
+    assert "时区：Asia/Tokyo" in timezone_status.get_result().get_plain_text()
+
+    revoke_event = make_event("状态 修正 撤销", message_id="revoke-1")
+    await invoke_message_handlers(revoke_event, adapter_plugin.config)
+    assert "已应用状态修正" in revoke_event.get_result().get_plain_text()
+    revoked_status = make_event("状态", message_id="status-revoked")
+    await invoke_message_handlers(revoked_status, adapter_plugin.config)
+    assert "当前状态：unknown" in revoked_status.get_result().get_plain_text()
+    assert scalar(adapter_plugin.db_path, "SELECT COUNT(*) FROM observations") == 1
+
+
 def test_config_schema_contains_only_phase3_configuration():
     schema_path = Path(__file__).resolve().parents[1] / "config.schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))

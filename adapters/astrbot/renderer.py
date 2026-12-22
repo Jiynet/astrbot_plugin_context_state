@@ -11,9 +11,11 @@ from zoneinfo import ZoneInfo
 _MAX_FIELD_CHARS = 160
 _BASIS_LABELS = {
     "explicit_fact": "explicit user fact",
+    "exception": "temporary user exception",
+    "correction": "explicit user correction",
     "conflict": "conflicting explicit facts",
     "none": "no valid explicit fact",
-    "baseline": "confirmed baseline",
+    "baseline": "confirmed baseline inference",
     "inference": "rule inference",
 }
 

@@ -8,6 +8,8 @@ from urllib.parse import quote
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context
 
+from ...core.engine import ContextStateEngine
+
 COMMAND_HANDLED_EXTRA_KEY = "_context_state_command_handled"
 DEFAULT_TIMEZONE = "UTC"
 
@@ -82,3 +84,16 @@ def resolve_event_timezone(
     if isinstance(value, str) and value.strip():
         return value
     return DEFAULT_TIMEZONE
+
+
+async def resolve_effective_timezone(
+    engine: ContextStateEngine,
+    subject_id: str,
+    context: Context,
+    event: AstrMessageEvent,
+) -> str:
+    """Prefer a saved subject timezone over the current session timezone."""
+    saved = await engine.get_subject_timezone(subject_id)
+    if saved is not None:
+        return saved
+    return resolve_event_timezone(context, event)

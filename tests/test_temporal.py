@@ -287,7 +287,10 @@ async def test_expired_sleep_fact_returns_unknown_without_inferring_awake(tmp_pa
     assert expired.state == "unknown"
     assert expired.attributes == {}
     assert expired.evidence_ids == ()
-    assert expired.uncertainty == "No currently valid explicit Temporal fact"
+    assert (
+        expired.uncertainty
+        == "No currently valid explicit or confirmed Temporal state"
+    )
     assert scalar(path, "SELECT COUNT(*) FROM state_facts") == 1
     assert (
         scalar(path, "SELECT status FROM state_facts WHERE id = 'fact:obs-sleep'")

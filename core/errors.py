@@ -21,6 +21,14 @@ class DomainNotRegisteredError(ContextStateError, LookupError):
     """Raised when no processor or resolver is registered for a domain."""
 
 
+class BaselineCandidateNotFoundError(ContextStateError, LookupError):
+    """Raised when a subject has no pending Baseline candidate."""
+
+
+class CorrectionError(ContextStateError, ValueError):
+    """Raised when a requested state correction cannot be planned safely."""
+
+
 class RepositoryNotInitializedError(ContextStateError, RuntimeError):
     """Raised when a repository is used before initialization or after closing."""
 

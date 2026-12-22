@@ -6,20 +6,27 @@ import asyncio
 import json
 import math
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import aiosqlite
 
 from ...core.errors import (
+    BaselineCandidateNotFoundError,
+    ContextStateError,
     ObservationValidationError,
     PersistenceError,
     RepositoryNotInitializedError,
 )
 from ...core.models import (
+    BaselineChangeCandidate,
+    BaselineStatus,
+    CandidateStatus,
+    ExceptionStatus,
     ExtractionMethod,
     FactStatus,
     Observation,
@@ -28,9 +35,13 @@ from ...core.models import (
     ProcessingStatus,
     SourceKind,
     StateAudit,
+    StateBaseline,
+    StateException,
     StateFact,
 )
 from .database import MIGRATIONS, Migration, SqliteDatabase
+
+_T = TypeVar("_T")
 
 
 class SqliteObservationRepository:
@@ -241,82 +252,366 @@ class SqliteObservationRepository:
             RepositoryNotInitializedError: If the repository is not open.
             PersistenceError: If the transaction fails.
         """
+
+        async def operation(connection: aiosqlite.Connection) -> None:
+            cursor = await connection.execute(
+                """
+                SELECT subject_id, domain, processing_status
+                FROM observations
+                WHERE id = ?
+                """,
+                (observation_id,),
+            )
+            observation_row = await cursor.fetchone()
+            await cursor.close()
+            if observation_row is None:
+                raise PersistenceError(f"Observation {observation_id!r} does not exist")
+            if observation_row["processing_status"] != "pending":
+                return
+            subject_id = cast(str, observation_row["subject_id"])
+            domain = cast(str, observation_row["domain"])
+            if decision is None:
+                await self._set_observation_status(
+                    connection,
+                    observation_id,
+                    "rejected",
+                )
+                return
+            await self._apply_decision_in_transaction(
+                connection,
+                subject_id,
+                domain,
+                decision,
+                observation_id=observation_id,
+            )
+            await self._set_observation_status(
+                connection,
+                observation_id,
+                "processed",
+            )
+
+        await self._write_transaction(operation)
+
+    async def list_active_exceptions(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateException]:
+        """Return active exceptions for a subject and domain."""
+        rows = await self._fetch_all(
+            """
+            SELECT *
+            FROM state_exceptions
+            WHERE subject_id = ? AND domain = ? AND status = 'active'
+            ORDER BY created_at, id
+            """,
+            (subject_id, domain),
+        )
+        return [self._decode_exception(row) for row in rows]
+
+    async def list_active_baselines(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateBaseline]:
+        """Return active Baseline versions for a subject and domain."""
+        rows = await self._fetch_all(
+            """
+            SELECT *
+            FROM state_baselines
+            WHERE subject_id = ? AND domain = ? AND status = 'active'
+            ORDER BY version DESC, id
+            """,
+            (subject_id, domain),
+        )
+        return [self._decode_baseline(row) for row in rows]
+
+    async def get_subject_timezone(self, subject_id: str) -> str | None:
+        """Return a saved subject timezone, if present."""
+        row = await self._fetch_one(
+            """
+            SELECT timezone
+            FROM subject_timezones
+            WHERE subject_id = ?
+            """,
+            (subject_id,),
+        )
+        return cast(str, row["timezone"]) if row is not None else None
+
+    async def set_subject_timezone(
+        self,
+        subject_id: str,
+        timezone: str,
+    ) -> None:
+        """Persist one validated subject IANA timezone."""
+
+        async def operation(connection: aiosqlite.Connection) -> None:
+            cursor = await connection.execute(
+                """
+                INSERT INTO subject_timezones (
+                    subject_id, timezone, updated_at
+                ) VALUES (?, ?, ?)
+                ON CONFLICT(subject_id) DO UPDATE SET
+                    timezone = excluded.timezone,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    subject_id,
+                    timezone,
+                    self._serialize_datetime(datetime.now(UTC)),
+                ),
+            )
+            await cursor.close()
+
+        await self._write_transaction(operation)
+
+    async def apply_correction(
+        self,
+        subject_id: str,
+        domain: str,
+        decision: ProcessingDecision,
+    ) -> None:
+        """Apply a correction decision atomically."""
+
+        async def operation(connection: aiosqlite.Connection) -> None:
+            await self._apply_decision_in_transaction(
+                connection,
+                subject_id,
+                domain,
+                decision,
+                observation_id=None,
+            )
+
+        await self._write_transaction(operation)
+
+    async def get_latest_pending_candidate(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> BaselineChangeCandidate | None:
+        """Return the newest pending Baseline candidate."""
+        row = await self._fetch_one(
+            """
+            SELECT *
+            FROM baseline_change_candidates
+            WHERE subject_id = ? AND domain = ? AND status = 'pending'
+            ORDER BY generated_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (subject_id, domain),
+        )
+        return self._decode_candidate(row) if row is not None else None
+
+    async def confirm_baseline(
+        self,
+        subject_id: str,
+        domain: str,
+        confirmed_at: datetime,
+    ) -> StateBaseline:
+        """Confirm the newest pending candidate and create a new version."""
+
+        async def operation(connection: aiosqlite.Connection) -> StateBaseline:
+            candidate = await self._select_latest_pending_candidate(
+                connection,
+                subject_id,
+                domain,
+            )
+            if candidate is None:
+                raise BaselineCandidateNotFoundError(
+                    "No pending Baseline candidate to confirm"
+                )
+            active = await self._select_active_baseline(
+                connection,
+                subject_id,
+                domain,
+            )
+            version = await self._next_baseline_version(
+                connection,
+                subject_id,
+                domain,
+            )
+            audits: list[StateAudit] = []
+            supersedes_id: str | None = None
+            if active is not None:
+                superseded = replace(active, status="superseded")
+                await self._set_entity_status(
+                    connection,
+                    table="state_baselines",
+                    entity_id=active.id,
+                    subject_id=subject_id,
+                    domain=domain,
+                    old_status="active",
+                    new_status="superseded",
+                )
+                supersedes_id = active.id
+                audits.append(
+                    StateAudit(
+                        id=f"audit:{candidate.id}:baseline-superseded:{active.id}",
+                        subject_id=subject_id,
+                        domain=domain,
+                        object_type="state_baseline",
+                        object_id=active.id,
+                        action="superseded",
+                        before=active.to_dict(),
+                        after=superseded.to_dict(),
+                        reason="Superseded by confirmed Baseline candidate",
+                        source_observation_id=None,
+                        actor="user",
+                        occurred_at=confirmed_at,
+                        effective_at=confirmed_at,
+                    )
+                )
+            baseline = StateBaseline(
+                id=f"baseline:{candidate.id}",
+                subject_id=subject_id,
+                domain=domain,
+                value=dict(candidate.proposed_value),
+                timezone=candidate.timezone,
+                valid_from=confirmed_at,
+                valid_to=None,
+                version=version,
+                status="active",
+                source_observation_ids=candidate.evidence_ids,
+                confirmed_at=confirmed_at,
+                supersedes_baseline_id=supersedes_id,
+            )
+            await self._insert_baseline(connection, baseline)
+            confirmed_candidate = replace(
+                candidate,
+                status="confirmed",
+                confirmed_at=confirmed_at,
+            )
+            await self._set_candidate_status(
+                connection,
+                candidate.id,
+                "confirmed",
+                confirmed_at,
+            )
+            audits.extend(
+                [
+                    StateAudit(
+                        id=f"audit:{candidate.id}:baseline-created",
+                        subject_id=subject_id,
+                        domain=domain,
+                        object_type="state_baseline",
+                        object_id=baseline.id,
+                        action="created",
+                        before=None,
+                        after=baseline.to_dict(),
+                        reason="User confirmed long-term Baseline change",
+                        source_observation_id=None,
+                        actor="user",
+                        occurred_at=confirmed_at,
+                        effective_at=confirmed_at,
+                    ),
+                    StateAudit(
+                        id=f"audit:{candidate.id}:candidate-confirmed",
+                        subject_id=subject_id,
+                        domain=domain,
+                        object_type="baseline_candidate",
+                        object_id=candidate.id,
+                        action="confirmed",
+                        before=candidate.to_dict(),
+                        after=confirmed_candidate.to_dict(),
+                        reason="User confirmed Baseline change candidate",
+                        source_observation_id=None,
+                        actor="user",
+                        occurred_at=confirmed_at,
+                        effective_at=confirmed_at,
+                    ),
+                ]
+            )
+            for audit in audits:
+                await self._insert_audit(connection, audit)
+            return baseline
+
+        return await self._write_transaction(operation)
+
+    async def reject_baseline(
+        self,
+        subject_id: str,
+        domain: str,
+        rejected_at: datetime,
+    ) -> BaselineChangeCandidate:
+        """Reject the newest pending candidate without changing Baseline."""
+
+        async def operation(
+            connection: aiosqlite.Connection,
+        ) -> BaselineChangeCandidate:
+            candidate = await self._select_latest_pending_candidate(
+                connection,
+                subject_id,
+                domain,
+            )
+            if candidate is None:
+                raise BaselineCandidateNotFoundError(
+                    "No pending Baseline candidate to reject"
+                )
+            rejected = replace(candidate, status="rejected")
+            await self._set_candidate_status(
+                connection,
+                candidate.id,
+                "rejected",
+                rejected_at,
+            )
+            await self._insert_audit(
+                connection,
+                StateAudit(
+                    id=f"audit:{candidate.id}:candidate-rejected",
+                    subject_id=subject_id,
+                    domain=domain,
+                    object_type="baseline_candidate",
+                    object_id=candidate.id,
+                    action="rejected",
+                    before=candidate.to_dict(),
+                    after=rejected.to_dict(),
+                    reason="User rejected Baseline change candidate",
+                    source_observation_id=None,
+                    actor="user",
+                    occurred_at=rejected_at,
+                    effective_at=rejected_at,
+                ),
+            )
+            return rejected
+
+        return await self._write_transaction(operation)
+
+    async def list_audits(
+        self,
+        subject_id: str,
+        domain: str,
+        limit: int = 20,
+    ) -> list[StateAudit]:
+        """Return newest Audit entries for a subject and domain."""
+        if limit < 1:
+            return []
+        rows = await self._fetch_all(
+            """
+            SELECT *
+            FROM state_audits
+            WHERE subject_id = ? AND domain = ?
+            ORDER BY occurred_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (subject_id, domain, limit),
+        )
+        return [self._decode_audit(row) for row in rows]
+
+    async def _write_transaction(
+        self,
+        operation: Callable[[aiosqlite.Connection], Awaitable[_T]],
+    ) -> _T:
         if not self._database.is_open:
             raise RepositoryNotInitializedError(
                 "SQLite observation repository is not initialized or has been closed"
             )
         connection = self._database.connection
-
         for attempt in range(self._max_write_attempts):
             try:
                 await connection.execute("BEGIN IMMEDIATE")
-                cursor = await connection.execute(
-                    """
-                    SELECT subject_id, domain, processing_status
-                    FROM observations
-                    WHERE id = ?
-                    """,
-                    (observation_id,),
-                )
-                observation_row = await cursor.fetchone()
-                await cursor.close()
-                if observation_row is None:
-                    raise PersistenceError(
-                        f"Observation {observation_id!r} does not exist"
-                    )
-
-                if observation_row["processing_status"] != "pending":
-                    await connection.commit()
-                    return
-
-                subject_id = cast(str, observation_row["subject_id"])
-                domain = cast(str, observation_row["domain"])
-                if decision is None:
-                    await self._set_observation_status(
-                        connection,
-                        observation_id,
-                        "rejected",
-                    )
-                    await connection.commit()
-                    return
-
-                self._validate_decision(
-                    observation_id,
-                    subject_id,
-                    domain,
-                    decision,
-                )
-                for fact_id in decision.superseded_fact_ids:
-                    cursor = await connection.execute(
-                        """
-                        UPDATE state_facts
-                        SET status = 'superseded'
-                        WHERE id = ?
-                          AND subject_id = ?
-                          AND domain = ?
-                          AND status = 'active'
-                        """,
-                        (fact_id, subject_id, domain),
-                    )
-                    rowcount = cursor.rowcount
-                    await cursor.close()
-                    if rowcount != 1:
-                        raise PersistenceError(
-                            f"Fact {fact_id!r} is not active for this subject/domain"
-                        )
-
-                if decision.new_fact is not None:
-                    await self._insert_fact(connection, decision.new_fact)
-                for audit in decision.audit_entries:
-                    await self._insert_audit(connection, audit)
-
-                await self._set_observation_status(
-                    connection,
-                    observation_id,
-                    "processed",
-                )
+                result = await operation(connection)
                 await connection.commit()
-                return
+                return result
             except asyncio.CancelledError:
                 await self._safe_rollback(connection)
                 raise
@@ -329,18 +624,231 @@ class SqliteObservationRepository:
                     await asyncio.sleep(self._retry_delay_seconds * (2**attempt))
                     continue
                 raise PersistenceError(
-                    "SQLite could not apply Observation processing"
+                    "SQLite could not complete the write transaction"
                 ) from exc
-            except PersistenceError:
+            except sqlite3.IntegrityError as exc:
+                await self._safe_rollback(connection)
+                raise PersistenceError(
+                    "Write violates a database integrity constraint"
+                ) from exc
+            except ContextStateError:
                 await self._safe_rollback(connection)
                 raise
             except Exception as exc:
                 await self._safe_rollback(connection)
                 raise PersistenceError(
-                    "Unexpected failure while applying Observation processing"
+                    "Unexpected failure during SQLite write transaction"
                 ) from exc
-
         raise PersistenceError("SQLite write retry limit was exhausted")
+
+    async def _fetch_all(
+        self,
+        sql: str,
+        parameters: tuple[object, ...] = (),
+    ) -> list[sqlite3.Row]:
+        if not self._database.is_open:
+            raise RepositoryNotInitializedError(
+                "SQLite observation repository is not initialized or has been closed"
+            )
+        try:
+            cursor = await self._database.connection.execute(sql, parameters)
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return list(rows)
+        except Exception as exc:
+            raise PersistenceError("Unable to read SQLite state") from exc
+
+    async def _fetch_one(
+        self,
+        sql: str,
+        parameters: tuple[object, ...] = (),
+    ) -> sqlite3.Row | None:
+        if not self._database.is_open:
+            raise RepositoryNotInitializedError(
+                "SQLite observation repository is not initialized or has been closed"
+            )
+        try:
+            cursor = await self._database.connection.execute(sql, parameters)
+            row = await cursor.fetchone()
+            await cursor.close()
+            return row
+        except Exception as exc:
+            raise PersistenceError("Unable to read SQLite state") from exc
+
+    async def _apply_decision_in_transaction(
+        self,
+        connection: aiosqlite.Connection,
+        subject_id: str,
+        domain: str,
+        decision: ProcessingDecision,
+        *,
+        observation_id: str | None,
+    ) -> None:
+        self._validate_decision(
+            observation_id,
+            subject_id,
+            domain,
+            decision,
+        )
+        for fact_id in decision.superseded_fact_ids:
+            await self._set_entity_status(
+                connection,
+                table="state_facts",
+                entity_id=fact_id,
+                subject_id=subject_id,
+                domain=domain,
+                old_status="active",
+                new_status="superseded",
+            )
+        for fact_id in decision.revoked_fact_ids:
+            await self._set_entity_status(
+                connection,
+                table="state_facts",
+                entity_id=fact_id,
+                subject_id=subject_id,
+                domain=domain,
+                old_status="active",
+                new_status="revoked",
+            )
+        for exception_id in decision.superseded_exception_ids:
+            await self._set_entity_status(
+                connection,
+                table="state_exceptions",
+                entity_id=exception_id,
+                subject_id=subject_id,
+                domain=domain,
+                old_status="active",
+                new_status="superseded",
+            )
+        for exception_id in decision.revoked_exception_ids:
+            await self._set_entity_status(
+                connection,
+                table="state_exceptions",
+                entity_id=exception_id,
+                subject_id=subject_id,
+                domain=domain,
+                old_status="active",
+                new_status="revoked",
+            )
+        if decision.new_exception is not None:
+            await self._insert_exception(connection, decision.new_exception)
+        if decision.baseline_candidate is not None:
+            await self._insert_candidate(connection, decision.baseline_candidate)
+        if decision.new_fact is not None:
+            await self._insert_fact(connection, decision.new_fact)
+        for audit in decision.audit_entries:
+            await self._insert_audit(connection, audit)
+
+    @staticmethod
+    async def _set_entity_status(
+        connection: aiosqlite.Connection,
+        *,
+        table: str,
+        entity_id: str,
+        subject_id: str,
+        domain: str,
+        old_status: str,
+        new_status: str,
+    ) -> None:
+        # Table names are fixed internal identifiers, never caller input.
+        cursor = await connection.execute(
+            f"""
+            UPDATE {table}
+            SET status = ?
+            WHERE id = ?
+              AND subject_id = ?
+              AND domain = ?
+              AND status = ?
+            """,
+            (new_status, entity_id, subject_id, domain, old_status),
+        )
+        rowcount = cursor.rowcount
+        await cursor.close()
+        if rowcount != 1:
+            raise PersistenceError(
+                f"{entity_id!r} is not {old_status} for this subject/domain"
+            )
+
+    @staticmethod
+    async def _select_latest_pending_candidate(
+        connection: aiosqlite.Connection,
+        subject_id: str,
+        domain: str,
+    ) -> BaselineChangeCandidate | None:
+        cursor = await connection.execute(
+            """
+            SELECT *
+            FROM baseline_change_candidates
+            WHERE subject_id = ? AND domain = ? AND status = 'pending'
+            ORDER BY generated_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (subject_id, domain),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return SqliteObservationRepository._decode_candidate(row) if row else None
+
+    @staticmethod
+    async def _select_active_baseline(
+        connection: aiosqlite.Connection,
+        subject_id: str,
+        domain: str,
+    ) -> StateBaseline | None:
+        cursor = await connection.execute(
+            """
+            SELECT *
+            FROM state_baselines
+            WHERE subject_id = ? AND domain = ? AND status = 'active'
+            LIMIT 1
+            """,
+            (subject_id, domain),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return SqliteObservationRepository._decode_baseline(row) if row else None
+
+    @staticmethod
+    async def _next_baseline_version(
+        connection: aiosqlite.Connection,
+        subject_id: str,
+        domain: str,
+    ) -> int:
+        cursor = await connection.execute(
+            """
+            SELECT COALESCE(MAX(version), 0) + 1
+            FROM state_baselines
+            WHERE subject_id = ? AND domain = ?
+            """,
+            (subject_id, domain),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return int(row[0]) if row is not None else 1
+
+    @staticmethod
+    async def _set_candidate_status(
+        connection: aiosqlite.Connection,
+        candidate_id: str,
+        status: CandidateStatus,
+        confirmed_at: datetime,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            UPDATE baseline_change_candidates
+            SET status = ?, confirmed_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                status,
+                SqliteObservationRepository._serialize_datetime(confirmed_at),
+                candidate_id,
+            ),
+        )
+        rowcount = cursor.rowcount
+        await cursor.close()
+        if rowcount != 1:
+            raise PersistenceError(f"Candidate {candidate_id!r} is no longer pending")
 
     async def _find_conflict(
         self,
@@ -422,15 +930,27 @@ class SqliteObservationRepository:
 
     @staticmethod
     def _validate_decision(
-        observation_id: str,
+        observation_id: str | None,
         subject_id: str,
         domain: str,
         decision: ProcessingDecision,
     ) -> None:
-        if len(set(decision.superseded_fact_ids)) != len(decision.superseded_fact_ids):
-            raise PersistenceError(
-                "Processing decision contains duplicate superseded fact IDs"
-            )
+        superseded_facts = set(decision.superseded_fact_ids)
+        revoked_facts = set(decision.revoked_fact_ids)
+        superseded_exceptions = set(decision.superseded_exception_ids)
+        revoked_exceptions = set(decision.revoked_exception_ids)
+        if (
+            len(superseded_facts) != len(decision.superseded_fact_ids)
+            or len(revoked_facts) != len(decision.revoked_fact_ids)
+            or len(superseded_exceptions) != len(decision.superseded_exception_ids)
+            or len(revoked_exceptions) != len(decision.revoked_exception_ids)
+        ):
+            raise PersistenceError("Processing decision contains duplicate entity IDs")
+        if (
+            superseded_facts & revoked_facts
+            or superseded_exceptions & revoked_exceptions
+        ):
+            raise PersistenceError("Entities cannot be both superseded and revoked")
         if decision.new_fact is not None:
             if (
                 decision.new_fact.subject_id != subject_id
@@ -442,14 +962,41 @@ class SqliteObservationRepository:
             if decision.new_fact.status != "active":
                 raise PersistenceError("New facts must be created with active status")
             supersedes = decision.new_fact.supersedes_fact_id
-            if (
-                supersedes is not None
-                and supersedes not in decision.superseded_fact_ids
-            ):
+            if supersedes is not None and supersedes not in superseded_facts:
                 raise PersistenceError(
                     "New fact supersedes a fact not included in the decision"
                 )
-        created_audit_ids = {
+        if decision.new_exception is not None:
+            if (
+                decision.new_exception.subject_id != subject_id
+                or decision.new_exception.domain != domain
+            ):
+                raise PersistenceError(
+                    "New exception subject/domain does not match context"
+                )
+            if decision.new_exception.status != "active":
+                raise PersistenceError(
+                    "New exceptions must be created with active status"
+                )
+        if decision.baseline_candidate is not None:
+            if (
+                decision.baseline_candidate.subject_id != subject_id
+                or decision.baseline_candidate.domain != domain
+            ):
+                raise PersistenceError(
+                    "Baseline candidate subject/domain does not match context"
+                )
+            if decision.baseline_candidate.status != "pending":
+                raise PersistenceError(
+                    "New Baseline candidates must have pending status"
+                )
+
+        new_fact_audit_ids = {
+            audit.object_id
+            for audit in decision.audit_entries
+            if audit.action in {"created", "corrected"}
+        }
+        candidate_audit_ids = {
             audit.object_id
             for audit in decision.audit_entries
             if audit.action == "created"
@@ -457,25 +1004,52 @@ class SqliteObservationRepository:
         superseded_audit_ids = {
             audit.object_id
             for audit in decision.audit_entries
-            if audit.action in {"superseded", "revoked"}
+            if audit.action in {"superseded", "corrected"}
+        }
+        revoked_audit_ids = {
+            audit.object_id
+            for audit in decision.audit_entries
+            if audit.action in {"revoked", "corrected"}
         }
         if (
             decision.new_fact is not None
-            and decision.new_fact.id not in created_audit_ids
+            and decision.new_fact.id not in new_fact_audit_ids
         ):
-            raise PersistenceError("New fact is missing its created Audit entry")
+            raise PersistenceError("New fact is missing its Audit entry")
+        if (
+            decision.new_exception is not None
+            and decision.new_exception.id not in new_fact_audit_ids
+        ):
+            raise PersistenceError("New exception is missing its Audit entry")
+        if (
+            decision.baseline_candidate is not None
+            and decision.baseline_candidate.id not in candidate_audit_ids
+        ):
+            raise PersistenceError(
+                "Baseline candidate is missing its created Audit entry"
+            )
         if any(
             fact_id not in superseded_audit_ids
-            for fact_id in decision.superseded_fact_ids
+            for fact_id in superseded_facts | superseded_exceptions
         ):
-            raise PersistenceError("Superseded fact is missing its Audit entry")
+            raise PersistenceError("Superseded entity is missing its Audit entry")
+        if any(
+            entity_id not in revoked_audit_ids
+            for entity_id in revoked_facts | revoked_exceptions
+        ):
+            raise PersistenceError("Revoked entity is missing its Audit entry")
         for audit in decision.audit_entries:
             if audit.subject_id != subject_id or audit.domain != domain:
                 raise PersistenceError(
                     "Audit subject/domain does not match Observation"
                 )
+            if observation_id is None and audit.source_observation_id is not None:
+                raise PersistenceError(
+                    "Correction Audit must not reference an Observation"
+                )
             if (
-                audit.source_observation_id is not None
+                observation_id is not None
+                and audit.source_observation_id is not None
                 and audit.source_observation_id != observation_id
             ):
                 raise PersistenceError(
@@ -552,6 +1126,133 @@ class SqliteObservationRepository:
                 fact.status,
                 fact.created_by,
                 fact.supersedes_fact_id,
+            ),
+        )
+        await cursor.close()
+
+    @staticmethod
+    async def _insert_exception(
+        connection: aiosqlite.Connection,
+        exception: StateException,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            INSERT INTO state_exceptions (
+                id, subject_id, domain, key, value_json, valid_from, valid_to,
+                status, source_observation_id, created_at,
+                supersedes_exception_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                exception.id,
+                exception.subject_id,
+                exception.domain,
+                exception.key,
+                json.dumps(
+                    exception.value,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                SqliteObservationRepository._serialize_datetime(exception.valid_from),
+                SqliteObservationRepository._serialize_datetime(exception.valid_to),
+                exception.status,
+                exception.source_observation_id,
+                SqliteObservationRepository._serialize_datetime(exception.created_at),
+                exception.supersedes_exception_id,
+            ),
+        )
+        await cursor.close()
+
+    @staticmethod
+    async def _insert_candidate(
+        connection: aiosqlite.Connection,
+        candidate: BaselineChangeCandidate,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            INSERT INTO baseline_change_candidates (
+                id, subject_id, domain, proposed_value_json, timezone,
+                proposed_valid_from, generated_at, evidence_ids_json,
+                algorithm_version, status, confirmed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                candidate.id,
+                candidate.subject_id,
+                candidate.domain,
+                json.dumps(
+                    candidate.proposed_value,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                candidate.timezone,
+                SqliteObservationRepository._serialize_datetime(
+                    candidate.proposed_valid_from
+                ),
+                SqliteObservationRepository._serialize_datetime(candidate.generated_at),
+                json.dumps(list(candidate.evidence_ids), ensure_ascii=False),
+                candidate.algorithm_version,
+                candidate.status,
+                (
+                    SqliteObservationRepository._serialize_datetime(
+                        candidate.confirmed_at
+                    )
+                    if candidate.confirmed_at is not None
+                    else None
+                ),
+            ),
+        )
+        await cursor.close()
+
+    @staticmethod
+    async def _insert_baseline(
+        connection: aiosqlite.Connection,
+        baseline: StateBaseline,
+    ) -> None:
+        cursor = await connection.execute(
+            """
+            INSERT INTO state_baselines (
+                id, subject_id, domain, value_json, timezone, valid_from,
+                valid_to, version, status, source_observation_ids_json,
+                confirmed_at, supersedes_baseline_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                baseline.id,
+                baseline.subject_id,
+                baseline.domain,
+                json.dumps(
+                    baseline.value,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                baseline.timezone,
+                SqliteObservationRepository._serialize_datetime(baseline.valid_from),
+                (
+                    SqliteObservationRepository._serialize_datetime(baseline.valid_to)
+                    if baseline.valid_to is not None
+                    else None
+                ),
+                baseline.version,
+                baseline.status,
+                json.dumps(
+                    list(baseline.source_observation_ids),
+                    ensure_ascii=False,
+                ),
+                (
+                    SqliteObservationRepository._serialize_datetime(
+                        baseline.confirmed_at
+                    )
+                    if baseline.confirmed_at is not None
+                    else None
+                ),
+                baseline.supersedes_baseline_id,
             ),
         )
         await cursor.close()
@@ -683,6 +1384,132 @@ class SqliteObservationRepository:
             status=cast(FactStatus, row["status"]),
             created_by=cast(str | None, row["created_by"]),
             supersedes_fact_id=cast(str | None, row["supersedes_fact_id"]),
+        )
+
+    @staticmethod
+    def _decode_exception(row: sqlite3.Row) -> StateException:
+        value = json.loads(cast(str, row["value_json"]))
+        return StateException(
+            id=cast(str, row["id"]),
+            subject_id=cast(str, row["subject_id"]),
+            domain=cast(str, row["domain"]),
+            key=cast(str, row["key"]),
+            value=cast(Any, value),
+            valid_from=SqliteObservationRepository._parse_datetime(
+                cast(str, row["valid_from"])
+            ),
+            valid_to=SqliteObservationRepository._parse_datetime(
+                cast(str, row["valid_to"])
+            ),
+            status=cast(ExceptionStatus, row["status"]),
+            source_observation_id=cast(
+                str | None,
+                row["source_observation_id"],
+            ),
+            created_at=SqliteObservationRepository._parse_datetime(
+                cast(str, row["created_at"])
+            ),
+            supersedes_exception_id=cast(
+                str | None,
+                row["supersedes_exception_id"],
+            ),
+        )
+
+    @staticmethod
+    def _decode_baseline(row: sqlite3.Row) -> StateBaseline:
+        value = json.loads(cast(str, row["value_json"]))
+        source_ids = json.loads(cast(str, row["source_observation_ids_json"]))
+        return StateBaseline(
+            id=cast(str, row["id"]),
+            subject_id=cast(str, row["subject_id"]),
+            domain=cast(str, row["domain"]),
+            value=cast(dict[str, Any], value),
+            timezone=cast(str, row["timezone"]),
+            valid_from=SqliteObservationRepository._parse_datetime(
+                cast(str, row["valid_from"])
+            ),
+            valid_to=(
+                SqliteObservationRepository._parse_datetime(cast(str, row["valid_to"]))
+                if row["valid_to"] is not None
+                else None
+            ),
+            version=int(row["version"]),
+            status=cast(BaselineStatus, row["status"]),
+            source_observation_ids=tuple(cast(list[str], source_ids)),
+            confirmed_at=(
+                SqliteObservationRepository._parse_datetime(
+                    cast(str, row["confirmed_at"])
+                )
+                if row["confirmed_at"] is not None
+                else None
+            ),
+            supersedes_baseline_id=cast(
+                str | None,
+                row["supersedes_baseline_id"],
+            ),
+        )
+
+    @staticmethod
+    def _decode_candidate(row: sqlite3.Row) -> BaselineChangeCandidate:
+        proposed = json.loads(cast(str, row["proposed_value_json"]))
+        evidence_ids = json.loads(cast(str, row["evidence_ids_json"]))
+        return BaselineChangeCandidate(
+            id=cast(str, row["id"]),
+            subject_id=cast(str, row["subject_id"]),
+            domain=cast(str, row["domain"]),
+            proposed_value=cast(dict[str, Any], proposed),
+            timezone=cast(str, row["timezone"]),
+            proposed_valid_from=SqliteObservationRepository._parse_datetime(
+                cast(str, row["proposed_valid_from"])
+            ),
+            generated_at=SqliteObservationRepository._parse_datetime(
+                cast(str, row["generated_at"])
+            ),
+            evidence_ids=tuple(cast(list[str], evidence_ids)),
+            algorithm_version=cast(str, row["algorithm_version"]),
+            status=cast(CandidateStatus, row["status"]),
+            confirmed_at=(
+                SqliteObservationRepository._parse_datetime(
+                    cast(str, row["confirmed_at"])
+                )
+                if row["confirmed_at"] is not None
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _decode_audit(row: sqlite3.Row) -> StateAudit:
+        before = (
+            json.loads(cast(str, row["before_json"]))
+            if row["before_json"] is not None
+            else None
+        )
+        after = (
+            json.loads(cast(str, row["after_json"]))
+            if row["after_json"] is not None
+            else None
+        )
+        return StateAudit(
+            id=cast(str, row["id"]),
+            subject_id=cast(str, row["subject_id"]),
+            domain=cast(str, row["domain"]),
+            object_type=cast(str, row["object_type"]),
+            object_id=cast(str, row["object_id"]),
+            action=cast(Any, row["action"]),
+            before=cast(dict[str, Any] | None, before),
+            after=cast(dict[str, Any] | None, after),
+            reason=cast(str, row["reason"]),
+            source_observation_id=cast(
+                str | None,
+                row["source_observation_id"],
+            ),
+            actor=cast(str, row["actor"]),
+            occurred_at=SqliteObservationRepository._parse_datetime(
+                cast(str, row["occurred_at"])
+            ),
+            effective_at=SqliteObservationRepository._parse_datetime(
+                cast(str, row["effective_at"])
+            ),
         )
 
     @staticmethod

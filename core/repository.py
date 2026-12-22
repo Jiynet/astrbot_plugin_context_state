@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
 from .models import (
+    BaselineChangeCandidate,
     Observation,
     ObservationSaveResult,
     ProcessingDecision,
+    StateAudit,
+    StateBaseline,
+    StateException,
     StateFact,
 )
 
@@ -79,4 +84,72 @@ class StateRepository(ObservationRepository, Protocol):
             RepositoryNotInitializedError: If the repository is not open.
             PersistenceError: If the transaction fails.
         """
+        ...
+
+    async def list_active_exceptions(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateException]:
+        """Return active exceptions for one subject and domain."""
+        ...
+
+    async def list_active_baselines(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> list[StateBaseline]:
+        """Return active Baseline versions for one subject and domain."""
+        ...
+
+    async def get_subject_timezone(self, subject_id: str) -> str | None:
+        """Return a saved subject timezone, if any."""
+        ...
+
+    async def set_subject_timezone(self, subject_id: str, timezone: str) -> None:
+        """Persist a validated subject IANA timezone."""
+        ...
+
+    async def apply_correction(
+        self,
+        subject_id: str,
+        domain: str,
+        decision: ProcessingDecision,
+    ) -> None:
+        """Apply a correction decision atomically."""
+        ...
+
+    async def get_latest_pending_candidate(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> BaselineChangeCandidate | None:
+        """Return the newest pending Baseline candidate."""
+        ...
+
+    async def confirm_baseline(
+        self,
+        subject_id: str,
+        domain: str,
+        confirmed_at: datetime,
+    ) -> StateBaseline:
+        """Confirm the newest pending candidate and activate a new version."""
+        ...
+
+    async def reject_baseline(
+        self,
+        subject_id: str,
+        domain: str,
+        rejected_at: datetime,
+    ) -> BaselineChangeCandidate:
+        """Reject the newest pending candidate without changing Baseline."""
+        ...
+
+    async def list_audits(
+        self,
+        subject_id: str,
+        domain: str,
+        limit: int = 20,
+    ) -> list[StateAudit]:
+        """Return newest Audit entries for one subject and domain."""
         ...

@@ -73,7 +73,17 @@ class ObservationSaveResult:
 
 
 FactStatus = Literal["active", "superseded", "revoked"]
-AuditAction = Literal["created", "superseded", "revoked", "corrected", "confirmed"]
+BaselineStatus = Literal["active", "superseded", "revoked"]
+ExceptionStatus = Literal["active", "superseded", "revoked"]
+CandidateStatus = Literal["pending", "confirmed", "rejected", "expired"]
+AuditAction = Literal[
+    "created",
+    "superseded",
+    "revoked",
+    "corrected",
+    "confirmed",
+    "rejected",
+]
 
 
 def _datetime_to_dict(value: datetime | None) -> str | None:
@@ -176,11 +186,129 @@ class StateAudit:
 
 
 @dataclass(frozen=True, slots=True)
+class StateException:
+    """A temporary user exception that can override a Baseline."""
+
+    id: str
+    subject_id: str
+    domain: str
+    key: str
+    value: Any
+    valid_from: datetime
+    valid_to: datetime
+    status: ExceptionStatus
+    source_observation_id: str | None
+    created_at: datetime
+    supersedes_exception_id: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "id": self.id,
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "key": self.key,
+            "value": self.value,
+            "valid_from": _datetime_to_dict(self.valid_from),
+            "valid_to": _datetime_to_dict(self.valid_to),
+            "status": self.status,
+            "source_observation_id": self.source_observation_id,
+            "created_at": _datetime_to_dict(self.created_at),
+            "supersedes_exception_id": self.supersedes_exception_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateBaseline:
+    """A user-confirmed long-term Temporal Baseline version."""
+
+    id: str
+    subject_id: str
+    domain: str
+    value: dict[str, Any]
+    timezone: str
+    valid_from: datetime
+    valid_to: datetime | None
+    version: int
+    status: BaselineStatus
+    source_observation_ids: tuple[str, ...]
+    confirmed_at: datetime | None
+    supersedes_baseline_id: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "id": self.id,
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "value": dict(self.value),
+            "timezone": self.timezone,
+            "valid_from": _datetime_to_dict(self.valid_from),
+            "valid_to": _datetime_to_dict(self.valid_to),
+            "version": self.version,
+            "status": self.status,
+            "source_observation_ids": list(self.source_observation_ids),
+            "confirmed_at": _datetime_to_dict(self.confirmed_at),
+            "supersedes_baseline_id": self.supersedes_baseline_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineChangeCandidate:
+    """A proposed Baseline change that requires explicit user confirmation."""
+
+    id: str
+    subject_id: str
+    domain: str
+    proposed_value: dict[str, Any]
+    timezone: str
+    proposed_valid_from: datetime
+    generated_at: datetime
+    evidence_ids: tuple[str, ...]
+    algorithm_version: str
+    status: CandidateStatus
+    confirmed_at: datetime | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation."""
+        return {
+            "id": self.id,
+            "subject_id": self.subject_id,
+            "domain": self.domain,
+            "proposed_value": dict(self.proposed_value),
+            "timezone": self.timezone,
+            "proposed_valid_from": _datetime_to_dict(self.proposed_valid_from),
+            "generated_at": _datetime_to_dict(self.generated_at),
+            "evidence_ids": list(self.evidence_ids),
+            "algorithm_version": self.algorithm_version,
+            "status": self.status,
+            "confirmed_at": _datetime_to_dict(self.confirmed_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StateCorrection:
+    """An explicit, subject-authorized correction request."""
+
+    id: str
+    subject_id: str
+    domain: str
+    action: Literal["revoke_all", "set_state"]
+    state: str | None
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class ProcessingDecision:
     """Domain decision to create and/or supersede state facts."""
 
     new_fact: StateFact | None = None
     superseded_fact_ids: tuple[str, ...] = ()
+    revoked_fact_ids: tuple[str, ...] = ()
+    new_exception: StateException | None = None
+    superseded_exception_ids: tuple[str, ...] = ()
+    revoked_exception_ids: tuple[str, ...] = ()
+    baseline_candidate: BaselineChangeCandidate | None = None
     audit_entries: tuple[StateAudit, ...] = ()
 
 

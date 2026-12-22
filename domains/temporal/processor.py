@@ -6,24 +6,28 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from ...core.models import (
+    BaselineChangeCandidate,
     Observation,
     ProcessingDecision,
     StateAudit,
+    StateException,
     StateFact,
 )
 from .errors import TemporalRuleError
 from .models import (
     AWAKE,
+    BASELINE_CANDIDATE_REQUESTED,
     DOMAIN,
+    EXCEPTION_CREATED,
     SLEEP_DIMENSION,
     SLEEP_MAX_DURATION,
     SLEEP_STARTED,
     WORK_DIMENSION,
     WORK_ENDED,
     WORK_STARTED,
-    end_of_local_day,
     require_timezone,
 )
+from .policies import evening_bounds, local_day_bounds
 
 
 class TemporalDomainProcessor:
@@ -60,6 +64,8 @@ class TemporalDomainProcessor:
             AWAKE,
             WORK_STARTED,
             WORK_ENDED,
+            EXCEPTION_CREATED,
+            BASELINE_CANDIDATE_REQUESTED,
         }:
             return None
 
@@ -69,6 +75,20 @@ class TemporalDomainProcessor:
             raise TemporalRuleError("Temporal event time must be timezone-aware")
         event_at = event_at.astimezone(UTC)
         processing_at = at.astimezone(UTC)
+
+        if observation.observation_type == EXCEPTION_CREATED:
+            return self._process_exception(
+                observation,
+                event_at=event_at,
+                processing_at=processing_at,
+                timezone=timezone,
+            )
+        if observation.observation_type == BASELINE_CANDIDATE_REQUESTED:
+            return self._process_baseline_candidate(
+                observation,
+                processing_at=processing_at,
+                timezone=timezone,
+            )
 
         relevant = [
             fact
@@ -94,7 +114,7 @@ class TemporalDomainProcessor:
             valid_to = (
                 event_at + SLEEP_MAX_DURATION
                 if observation.observation_type == SLEEP_STARTED
-                else end_of_local_day(event_at, timezone)
+                else local_day_bounds(event_at, timezone)[1]
             )
             new_fact = StateFact(
                 id=f"fact:{observation.id}",
@@ -154,6 +174,102 @@ class TemporalDomainProcessor:
             new_fact=new_fact,
             superseded_fact_ids=tuple(fact.id for fact in conflicts),
             audit_entries=tuple(audits),
+        )
+
+    @staticmethod
+    def _process_exception(
+        observation: Observation,
+        *,
+        event_at: datetime,
+        processing_at: datetime,
+        timezone: str,
+    ) -> ProcessingDecision:
+        exception_data = observation.payload.get("exception")
+        if not isinstance(exception_data, dict):
+            raise TemporalRuleError("Exception observation payload is invalid")
+        key = exception_data.get("key")
+        value = exception_data.get("value")
+        kind = exception_data.get("kind")
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TemporalRuleError("Exception key and value must be strings")
+        if kind == "local_day":
+            valid_from, valid_to = local_day_bounds(event_at, timezone)
+        elif kind == "evening":
+            valid_from, valid_to = evening_bounds(event_at, timezone)
+        else:
+            raise TemporalRuleError("Unsupported Temporal exception kind")
+        exception = StateException(
+            id=f"exception:{observation.id}",
+            subject_id=observation.subject_id,
+            domain=DOMAIN,
+            key=key,
+            value=value,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            status="active",
+            source_observation_id=observation.id,
+            created_at=processing_at,
+        )
+        audit = StateAudit(
+            id=f"audit:{observation.id}:exception-created",
+            subject_id=observation.subject_id,
+            domain=DOMAIN,
+            object_type="state_exception",
+            object_id=exception.id,
+            action="created",
+            before=None,
+            after=exception.to_dict(),
+            reason=f"Explicit user exception: {key}={value}",
+            source_observation_id=observation.id,
+            actor="user",
+            occurred_at=processing_at,
+            effective_at=valid_from,
+        )
+        return ProcessingDecision(
+            new_exception=exception,
+            audit_entries=(audit,),
+        )
+
+    @staticmethod
+    def _process_baseline_candidate(
+        observation: Observation,
+        *,
+        processing_at: datetime,
+        timezone: str,
+    ) -> ProcessingDecision:
+        proposed = observation.payload.get("baseline")
+        if not isinstance(proposed, dict):
+            raise TemporalRuleError("Baseline candidate payload is invalid")
+        candidate = BaselineChangeCandidate(
+            id=f"candidate:{observation.id}",
+            subject_id=observation.subject_id,
+            domain=DOMAIN,
+            proposed_value=dict(proposed),
+            timezone=timezone,
+            proposed_valid_from=processing_at,
+            generated_at=processing_at,
+            evidence_ids=(observation.id,),
+            algorithm_version="rule-v1",
+            status="pending",
+        )
+        audit = StateAudit(
+            id=f"audit:{observation.id}:candidate-created",
+            subject_id=observation.subject_id,
+            domain=DOMAIN,
+            object_type="baseline_candidate",
+            object_id=candidate.id,
+            action="created",
+            before=None,
+            after=candidate.to_dict(),
+            reason="Explicit user request to change long-term Baseline",
+            source_observation_id=observation.id,
+            actor="user",
+            occurred_at=processing_at,
+            effective_at=candidate.proposed_valid_from,
+        )
+        return ProcessingDecision(
+            baseline_candidate=candidate,
+            audit_entries=(audit,),
         )
 
     @staticmethod

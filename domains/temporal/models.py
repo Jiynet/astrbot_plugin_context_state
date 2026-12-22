@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import TemporalRuleError
@@ -13,6 +13,8 @@ SLEEP_STARTED = "sleep_started"
 AWAKE = "awake"
 WORK_STARTED = "work_started"
 WORK_ENDED = "work_ended"
+EXCEPTION_CREATED = "exception_created"
+BASELINE_CANDIDATE_REQUESTED = "baseline_candidate_requested"
 
 SLEEP_DIMENSION = "sleep"
 WORK_DIMENSION = "work"
@@ -38,28 +40,3 @@ def require_timezone(name: str) -> ZoneInfo:
         return ZoneInfo(name)
     except ZoneInfoNotFoundError as exc:
         raise TemporalRuleError(f"Unknown IANA timezone: {name}") from exc
-
-
-def end_of_local_day(value: datetime, timezone: str) -> datetime:
-    """Return the next local midnight in UTC.
-
-    Args:
-        value: An aware datetime to interpret in the user's timezone.
-        timezone: IANA timezone name.
-
-    Returns:
-        The exclusive end of the local calendar day converted to UTC.
-
-    Raises:
-        TemporalRuleError: If the value is naive or timezone is invalid.
-    """
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise TemporalRuleError("Temporal time boundary requires an aware datetime")
-    zone = require_timezone(timezone)
-    local_date = value.astimezone(zone).date()
-    next_local_midnight = datetime.combine(
-        local_date + timedelta(days=1),
-        time.min,
-        tzinfo=zone,
-    )
-    return next_local_midnight.astimezone(UTC)

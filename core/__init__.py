@@ -3,8 +3,10 @@
 from .clock import Clock, SystemClock
 from .engine import ContextStateEngine
 from .errors import (
+    BaselineCandidateNotFoundError,
     ClockError,
     ContextStateError,
+    CorrectionError,
     DatabaseError,
     DatabaseInitializationError,
     DomainNotRegisteredError,
@@ -16,25 +18,33 @@ from .errors import (
     SchemaVersionError,
 )
 from .models import (
+    BaselineChangeCandidate,
     ContextSnapshot,
     Observation,
     ObservationSaveResult,
     ProcessingDecision,
     StateAudit,
+    StateBaseline,
+    StateCorrection,
+    StateException,
     StateFact,
     StateProjection,
 )
 from .repository import ObservationRepository, StateRepository
-from .resolver import DomainProcessor, DomainResolver
+from .resolver import DomainCorrector, DomainProcessor, DomainResolver
 
 __all__ = [
+    "BaselineCandidateNotFoundError",
+    "BaselineChangeCandidate",
     "Clock",
     "ClockError",
     "ContextStateEngine",
     "ContextSnapshot",
     "ContextStateError",
+    "CorrectionError",
     "DatabaseError",
     "DatabaseInitializationError",
+    "DomainCorrector",
     "DomainNotRegisteredError",
     "DomainProcessor",
     "DomainResolver",
@@ -49,6 +59,9 @@ __all__ = [
     "RepositoryNotInitializedError",
     "SchemaVersionError",
     "StateAudit",
+    "StateBaseline",
+    "StateCorrection",
+    "StateException",
     "StateFact",
     "StateProjection",
     "StateRepository",

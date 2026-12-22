@@ -12,25 +12,31 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .clock import Clock
 from .errors import (
     ClockError,
+    CorrectionError,
     DomainNotRegisteredError,
     EngineNotInitializedError,
     ObservationValidationError,
 )
 from .models import (
+    BaselineChangeCandidate,
     ContextSnapshot,
     ExtractionMethod,
     Observation,
     ObservationSaveResult,
     ProcessingStatus,
     SourceKind,
+    StateAudit,
+    StateBaseline,
+    StateCorrection,
     StateProjection,
 )
 from .repository import ObservationRepository, StateRepository
-from .resolver import DomainProcessor, DomainResolver
+from .resolver import DomainCorrector, DomainProcessor, DomainResolver
 
 MAX_SUBJECT_ID_LENGTH = 512
 MAX_OBSERVATION_ID_LENGTH = 128
@@ -64,6 +70,7 @@ class ContextStateEngine:
         *,
         processors: Mapping[str, DomainProcessor] | None = None,
         resolvers: Mapping[str, DomainResolver] | None = None,
+        correctors: Mapping[str, DomainCorrector] | None = None,
     ) -> None:
         """Create an Engine over a repository and clock.
 
@@ -72,6 +79,7 @@ class ContextStateEngine:
             clock: Clock used to stamp observations without an observed time.
             processors: Optional domain-specific Observation processors.
             resolvers: Optional domain-specific state resolvers.
+            correctors: Optional domain-specific correction planners.
 
         Raises:
             TypeError: If domain processing requires missing repository methods.
@@ -80,8 +88,21 @@ class ContextStateEngine:
         self._clock = clock
         self._processors = dict(processors or {})
         self._resolvers = dict(resolvers or {})
-        if self._processors or self._resolvers:
-            required_methods = ("list_active_facts", "apply_processing")
+        self._correctors = dict(correctors or {})
+        if self._processors or self._resolvers or self._correctors:
+            required_methods = (
+                "list_active_facts",
+                "list_active_exceptions",
+                "list_active_baselines",
+                "apply_processing",
+                "apply_correction",
+                "get_subject_timezone",
+                "set_subject_timezone",
+                "get_latest_pending_candidate",
+                "confirm_baseline",
+                "reject_baseline",
+                "list_audits",
+            )
             if any(
                 not callable(getattr(repository, method, None))
                 for method in required_methods
@@ -157,11 +178,15 @@ class ContextStateEngine:
                 subject_id,
                 normalized.domain,
             )
+            effective_timezone = await self._effective_timezone(
+                subject_id,
+                timezone,
+            )
             decision = processor.process(
                 normalized,
                 active_facts,
                 at=received_at,
-                timezone=timezone,
+                timezone=effective_timezone,
             )
             await self._state_repository.apply_processing(
                 normalized.id,
@@ -219,7 +244,19 @@ class ContextStateEngine:
                 f"No resolver is registered for domain {normalized_domain!r}"
             )
         target_time = self._normalize_datetime(at, field="at")
+        effective_timezone = await self._effective_timezone(
+            subject_id,
+            timezone,
+        )
         facts = await self._state_repository.list_active_facts(
+            subject_id,
+            normalized_domain,
+        )
+        exceptions = await self._state_repository.list_active_exceptions(
+            subject_id,
+            normalized_domain,
+        )
+        baselines = await self._state_repository.list_active_baselines(
             subject_id,
             normalized_domain,
         )
@@ -227,7 +264,9 @@ class ContextStateEngine:
             subject_id,
             target_time,
             facts,
-            timezone=timezone,
+            timezone=effective_timezone,
+            exceptions=exceptions,
+            baselines=baselines,
         )
 
     async def get_context(
@@ -264,6 +303,10 @@ class ContextStateEngine:
         target_time = (
             generated_at if at is None else self._normalize_datetime(at, field="at")
         )
+        effective_timezone = await self._effective_timezone(
+            subject_id,
+            timezone,
+        )
 
         if domains is None:
             selected_domains = sorted(self._resolvers)
@@ -288,16 +331,207 @@ class ContextStateEngine:
                 subject_id,
                 domain,
                 target_time,
-                timezone=timezone,
+                timezone=effective_timezone,
             )
 
         return ContextSnapshot(
             subject_id=subject_id,
             generated_at=generated_at,
-            timezone=timezone,
+            timezone=effective_timezone,
             projections=MappingProxyType(projections),
             snapshot_id=uuid.uuid4().hex,
         )
+
+    async def correct(
+        self,
+        subject_id: str,
+        correction: StateCorrection,
+        *,
+        timezone: str = "UTC",
+    ) -> None:
+        """Apply an authorized, domain-planned correction atomically."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        if not isinstance(correction, StateCorrection):
+            raise CorrectionError("correction must be a StateCorrection instance")
+        if correction.subject_id != subject_id:
+            raise CorrectionError("Correction subject does not match caller subject")
+        normalized_domain = self._normalize_structured_name(
+            correction.domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        corrector = self._correctors.get(normalized_domain)
+        if corrector is None:
+            raise DomainNotRegisteredError(
+                f"No corrector is registered for domain {normalized_domain!r}"
+            )
+        effective_timezone = await self._effective_timezone(
+            subject_id,
+            timezone,
+        )
+        facts = await self._state_repository.list_active_facts(
+            subject_id,
+            normalized_domain,
+        )
+        exceptions = await self._state_repository.list_active_exceptions(
+            subject_id,
+            normalized_domain,
+        )
+        decision = corrector.plan_correction(
+            replace(correction, domain=normalized_domain),
+            facts,
+            exceptions,
+            at=self._read_clock(),
+            timezone=effective_timezone,
+        )
+        await self._state_repository.apply_correction(
+            subject_id,
+            normalized_domain,
+            decision,
+        )
+
+    async def get_history(
+        self,
+        subject_id: str,
+        domain: str,
+        limit: int = 20,
+    ) -> list[StateAudit]:
+        """Return recent Audit entries for one subject and domain."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        normalized_domain = self._normalize_structured_name(
+            domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ObservationValidationError("history limit must be a positive integer")
+        return await self._state_repository.list_audits(
+            subject_id,
+            normalized_domain,
+            min(limit, 100),
+        )
+
+    async def get_subject_timezone(self, subject_id: str) -> str | None:
+        """Return the subject's saved IANA timezone, if configured."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        return await self._state_repository.get_subject_timezone(subject_id)
+
+    async def set_subject_timezone(
+        self,
+        subject_id: str,
+        timezone: str,
+    ) -> None:
+        """Validate and save a subject IANA timezone."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        self._validate_timezone_name(timezone)
+        await self._state_repository.set_subject_timezone(subject_id, timezone)
+
+    async def get_pending_baseline_candidate(
+        self,
+        subject_id: str,
+        domain: str = "temporal",
+    ) -> BaselineChangeCandidate | None:
+        """Return the newest pending Baseline candidate."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        normalized_domain = self._normalize_structured_name(
+            domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        return await self._state_repository.get_latest_pending_candidate(
+            subject_id,
+            normalized_domain,
+        )
+
+    async def confirm_baseline(
+        self,
+        subject_id: str,
+        domain: str = "temporal",
+    ) -> StateBaseline:
+        """Confirm the newest pending Baseline candidate."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        normalized_domain = self._normalize_structured_name(
+            domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        return await self._state_repository.confirm_baseline(
+            subject_id,
+            normalized_domain,
+            self._read_clock(),
+        )
+
+    async def reject_baseline(
+        self,
+        subject_id: str,
+        domain: str = "temporal",
+    ) -> BaselineChangeCandidate:
+        """Reject the newest pending Baseline candidate."""
+        self._require_initialized()
+        self._validate_opaque_text(
+            subject_id,
+            field="subject_id",
+            max_length=MAX_SUBJECT_ID_LENGTH,
+        )
+        normalized_domain = self._normalize_structured_name(
+            domain,
+            field="domain",
+            max_length=MAX_DOMAIN_LENGTH,
+        )
+        return await self._state_repository.reject_baseline(
+            subject_id,
+            normalized_domain,
+            self._read_clock(),
+        )
+
+    async def _effective_timezone(
+        self,
+        subject_id: str,
+        fallback: str,
+    ) -> str:
+        saved = await self._state_repository.get_subject_timezone(subject_id)
+        return saved or fallback
+
+    @staticmethod
+    def _validate_timezone_name(timezone: str) -> None:
+        if not isinstance(timezone, str) or not timezone.strip():
+            raise ObservationValidationError("timezone must be a non-empty IANA name")
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ObservationValidationError(
+                f"Unknown IANA timezone: {timezone}"
+            ) from exc
 
     def _require_initialized(self) -> None:
         if not self._initialized:

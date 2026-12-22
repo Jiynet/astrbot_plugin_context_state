@@ -132,6 +132,142 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=3,
+        statements=(
+            "DROP INDEX IF EXISTS idx_state_audits_lookup",
+            "ALTER TABLE state_audits RENAME TO state_audits_v2",
+            """
+            CREATE TABLE state_audits (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                object_type TEXT NOT NULL,
+                object_id TEXT NOT NULL,
+                action TEXT NOT NULL CHECK (
+                    action IN (
+                        'created',
+                        'superseded',
+                        'revoked',
+                        'corrected',
+                        'confirmed',
+                        'rejected'
+                    )
+                ),
+                before_json TEXT,
+                after_json TEXT,
+                reason TEXT NOT NULL,
+                source_observation_id TEXT REFERENCES observations(id)
+                    ON DELETE SET NULL,
+                actor TEXT NOT NULL,
+                occurred_at TEXT NOT NULL,
+                effective_at TEXT NOT NULL
+            )
+            """,
+            """
+            INSERT INTO state_audits (
+                id, subject_id, domain, object_type, object_id, action,
+                before_json, after_json, reason, source_observation_id,
+                actor, occurred_at, effective_at
+            )
+            SELECT
+                id, subject_id, domain, object_type, object_id, action,
+                before_json, after_json, reason, source_observation_id,
+                actor, occurred_at, effective_at
+            FROM state_audits_v2
+            """,
+            "DROP TABLE state_audits_v2",
+            """
+            CREATE INDEX idx_state_audits_lookup
+            ON state_audits (subject_id, domain, occurred_at)
+            """,
+            """
+            CREATE TABLE subject_timezones (
+                subject_id TEXT PRIMARY KEY,
+                timezone TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE state_exceptions (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('active', 'superseded', 'revoked')
+                ),
+                source_observation_id TEXT REFERENCES observations(id)
+                    ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                supersedes_exception_id TEXT REFERENCES state_exceptions(id)
+                    ON DELETE SET NULL
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX idx_state_exceptions_source_observation
+            ON state_exceptions (source_observation_id)
+            WHERE source_observation_id IS NOT NULL
+            """,
+            """
+            CREATE INDEX idx_state_exceptions_lookup
+            ON state_exceptions (
+                subject_id, domain, status, valid_from, valid_to
+            )
+            """,
+            """
+            CREATE TABLE state_baselines (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                value_json TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT,
+                version INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('active', 'superseded', 'revoked')
+                ),
+                source_observation_ids_json TEXT NOT NULL,
+                confirmed_at TEXT,
+                supersedes_baseline_id TEXT REFERENCES state_baselines(id)
+                    ON DELETE SET NULL,
+                UNIQUE (subject_id, domain, version)
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX idx_state_baselines_one_active
+            ON state_baselines (subject_id, domain)
+            WHERE status = 'active'
+            """,
+            """
+            CREATE TABLE baseline_change_candidates (
+                id TEXT PRIMARY KEY,
+                subject_id TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                proposed_value_json TEXT NOT NULL,
+                timezone TEXT NOT NULL,
+                proposed_valid_from TEXT NOT NULL,
+                generated_at TEXT NOT NULL,
+                evidence_ids_json TEXT NOT NULL,
+                algorithm_version TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (
+                    status IN ('pending', 'confirmed', 'rejected', 'expired')
+                ),
+                confirmed_at TEXT
+            )
+            """,
+            """
+            CREATE INDEX idx_baseline_candidates_lookup
+            ON baseline_change_candidates (
+                subject_id, domain, status, generated_at
+            )
+            """,
+        ),
+    ),
 )
 
 

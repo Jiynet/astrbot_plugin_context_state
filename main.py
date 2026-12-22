@@ -17,6 +17,7 @@ from .adapters.astrbot.renderer import TemporalContextRenderer
 from .core import Clock, ContextStateEngine, SystemClock
 from .core.delivery import DeterministicDeliveryPolicy
 from .domains.temporal import (
+    TemporalCorrector,
     TemporalDomainProcessor,
     TemporalExtractor,
     TemporalResolver,
@@ -93,6 +94,7 @@ class ContextStatePlugin(Star):
                 self._clock,
                 processors={DOMAIN: TemporalDomainProcessor()},
                 resolvers={DOMAIN: TemporalResolver()},
+                correctors={DOMAIN: TemporalCorrector()},
             )
             await engine.initialize()
             self._engine = engine
@@ -144,7 +146,7 @@ class ContextStatePlugin(Star):
             yield event.plain_result("状态功能当前未启用或不可用。")
             return
         try:
-            text = await handler.render_status(event)
+            text = await handler.handle(event)
         except Exception:
             self.logger.exception("Context State status command failed")
             text = "暂时无法读取当前状态。"

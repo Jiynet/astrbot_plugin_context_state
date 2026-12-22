@@ -60,7 +60,10 @@ async def test_resolver_returns_unknown_without_valid_facts():
     assert projection.state == "unknown"
     assert projection.attributes == {}
     assert projection.evidence_ids == ()
-    assert projection.uncertainty == "No currently valid explicit Temporal fact"
+    assert (
+        projection.uncertainty
+        == "No currently valid explicit or confirmed Temporal state"
+    )
 
 
 @pytest.mark.asyncio
@@ -156,4 +159,7 @@ async def test_resolver_rejects_invalid_timezone_and_unsupported_value():
         timezone="UTC",
     )
     assert projection.state == "unknown"
-    assert projection.uncertainty == "Selected explicit fact has an unsupported value"
+    assert (
+        projection.uncertainty
+        == "Selected Temporal source has an unsupported value"
+    )

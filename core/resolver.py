@@ -8,6 +8,9 @@ from typing import Protocol
 from .models import (
     Observation,
     ProcessingDecision,
+    StateBaseline,
+    StateCorrection,
+    StateException,
     StateFact,
     StateProjection,
 )
@@ -42,6 +45,26 @@ class DomainResolver(Protocol):
         facts: list[StateFact],
         *,
         timezone: str,
+        exceptions: list[StateException] | None = None,
+        baselines: list[StateBaseline] | None = None,
     ) -> StateProjection:
         """Calculate the current state at one time and timezone."""
+        ...
+
+
+class DomainCorrector(Protocol):
+    """Translate an authorized correction into auditable state changes."""
+
+    domain: str
+
+    def plan_correction(
+        self,
+        correction: StateCorrection,
+        active_facts: list[StateFact],
+        active_exceptions: list[StateException],
+        *,
+        at: datetime,
+        timezone: str,
+    ) -> ProcessingDecision:
+        """Return an auditable correction decision."""
         ...

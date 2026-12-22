@@ -11,8 +11,8 @@ from ...core.engine import ContextStateEngine
 from ...core.models import ObservationSaveResult
 from ...domains.temporal import TemporalExtractor
 from .identity import (
+    resolve_effective_timezone,
     resolve_event_identity,
-    resolve_event_timezone,
     was_command_handled,
 )
 
@@ -55,7 +55,12 @@ class AstrBotObservationHandler:
         if observation is None:
             return None
 
-        timezone = resolve_event_timezone(self._context, event)
+        timezone = await resolve_effective_timezone(
+            self._engine,
+            identity.subject_id,
+            self._context,
+            event,
+        )
         return await self._engine.observe(
             identity.subject_id,
             observation,

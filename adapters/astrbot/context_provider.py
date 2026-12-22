@@ -15,8 +15,8 @@ from ...core.delivery import (
 )
 from ...core.engine import ContextStateEngine
 from .identity import (
+    resolve_effective_timezone,
     resolve_event_identity,
-    resolve_event_timezone,
     was_command_handled,
 )
 from .renderer import TemporalContextRenderer
@@ -63,7 +63,12 @@ class AstrBotContextProvider:
         if identity is None:
             return False
 
-        timezone = resolve_event_timezone(self._context, event)
+        timezone = await resolve_effective_timezone(
+            self._engine,
+            identity.subject_id,
+            self._context,
+            event,
+        )
         async with asyncio.timeout(_ENGINE_TIMEOUT_SECONDS):
             snapshot = await self._engine.get_context(
                 identity.subject_id,
