@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import perf_counter
 
 from astrbot.api.agents import TextPart
 from astrbot.api.event import AstrMessageEvent
@@ -60,30 +61,31 @@ class AstrBotContextProvider:
         Returns:
             Whether a temporary content part was appended.
         """
-        if was_command_handled(event):
+        started = perf_counter()
+
+        def record_skip(
+            reason_code: str,
+            *,
+            subject_id: str | None = None,
+        ) -> None:
             self._telemetry.record(
                 "context.skipped",
+                subject_id=subject_id,
                 domain="temporal",
-                reason_code="command",
+                reason_code=reason_code,
+                duration_ms=(perf_counter() - started) * 1000,
                 schema_version=1,
             )
+
+        if was_command_handled(event):
+            record_skip("command")
             return False
         if not self._uses_native_runtime(event):
-            self._telemetry.record(
-                "context.skipped",
-                domain="temporal",
-                reason_code="runtime_unsupported",
-                schema_version=1,
-            )
+            record_skip("runtime_unsupported")
             return False
         identity = resolve_event_identity(event)
         if identity is None:
-            self._telemetry.record(
-                "context.skipped",
-                domain="temporal",
-                reason_code="identity_unavailable",
-                schema_version=1,
-            )
+            record_skip("identity_unavailable")
             return False
 
         try:
@@ -115,12 +117,9 @@ class AstrBotContextProvider:
                 )
             )
             if not decision.should_inject or decision.payload is None:
-                self._telemetry.record(
-                    "context.skipped",
+                record_skip(
+                    decision.reason,
                     subject_id=identity.subject_id,
-                    domain="temporal",
-                    reason_code=decision.reason,
-                    schema_version=1,
                 )
                 return False
             rendered = self._renderer.render(
@@ -128,12 +127,9 @@ class AstrBotContextProvider:
                 self._max_context_chars,
             )
             if not rendered:
-                self._telemetry.record(
-                    "context.skipped",
+                record_skip(
+                    "renderer_or_budget",
                     subject_id=identity.subject_id,
-                    domain="temporal",
-                    reason_code="renderer_or_budget",
-                    schema_version=1,
                 )
                 return False
             if (
@@ -141,12 +137,9 @@ class AstrBotContextProvider:
                 or resolve_event_identity(event) is None
                 or not self._uses_native_runtime(event)
             ):
-                self._telemetry.record(
-                    "context.skipped",
+                record_skip(
+                    "guard_failed",
                     subject_id=identity.subject_id,
-                    domain="temporal",
-                    reason_code="guard_failed",
-                    schema_version=1,
                 )
                 return False
 
@@ -162,16 +155,14 @@ class AstrBotContextProvider:
                 "context.injected",
                 subject_id=identity.subject_id,
                 domain="temporal",
+                duration_ms=(perf_counter() - started) * 1000,
                 schema_version=1,
             )
             return True
         except Exception as exc:
-            self._telemetry.record(
-                "context.skipped",
+            record_skip(
+                type(exc).__name__,
                 subject_id=identity.subject_id,
-                domain="temporal",
-                reason_code=type(exc).__name__,
-                schema_version=1,
             )
             raise
 
