@@ -51,6 +51,30 @@ class ObservationRepository(Protocol):
 class StateRepository(ObservationRepository, Protocol):
     """Extend Observation persistence with Fact and Audit operations."""
 
+    async def list_pending_observations(self) -> list[Observation]:
+        """Return pending Observations ordered for safe recovery.
+
+        Returns:
+            Pending Observations ordered by subject, domain, and observed time.
+        """
+        ...
+
+    async def get_latest_processed_observed_at(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> datetime | None:
+        """Return the newest processed Observation time for a subject/domain.
+
+        Args:
+            subject_id: Subject whose watermark is requested.
+            domain: Domain whose watermark is requested.
+
+        Returns:
+            The newest processed ``observed_at`` value, or None.
+        """
+        ...
+
     async def list_active_facts(
         self,
         subject_id: str,

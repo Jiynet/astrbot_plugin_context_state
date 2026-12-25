@@ -94,6 +94,40 @@ class SqliteObservationRepository:
         """Close the database connection."""
         await self._database.close()
 
+    async def list_pending_observations(self) -> list[Observation]:
+        """Return pending Observations ordered by subject, domain, and time."""
+        rows = await self._fetch_all(
+            """
+            SELECT *
+            FROM observations
+            WHERE processing_status = 'pending'
+            ORDER BY subject_id, domain, observed_at, id
+            """
+        )
+        return [self._decode_row(row) for row in rows]
+
+    async def get_latest_processed_observed_at(
+        self,
+        subject_id: str,
+        domain: str,
+    ) -> datetime | None:
+        """Return the newest processed Observation time for one subject/domain."""
+        row = await self._fetch_one(
+            """
+            SELECT observed_at
+            FROM observations
+            WHERE subject_id = ?
+              AND domain = ?
+              AND processing_status = 'processed'
+            ORDER BY observed_at DESC, id DESC
+            LIMIT 1
+            """,
+            (subject_id, domain),
+        )
+        if row is None:
+            return None
+        return self._parse_datetime(cast(str, row["observed_at"]))
+
     async def save(self, observation: Observation) -> ObservationSaveResult:
         """Persist a normalized observation idempotently.
 

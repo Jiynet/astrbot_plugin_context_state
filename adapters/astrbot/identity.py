@@ -20,6 +20,7 @@ class EventIdentity:
 
     subject_id: str
     platform_id: str
+    bot_id: str
     sender_id: str
     message_id: str
     idempotency_key: str
@@ -37,18 +38,24 @@ def resolve_event_identity(event: AstrMessageEvent) -> EventIdentity | None:
     if event.event_kind != "message" or not event.is_private_chat():
         return None
     platform_id = str(event.get_platform_id() or "")
+    bot_id = str(event.get_self_id() or "")
     sender_id = str(event.get_sender_id() or "")
     message_id = str(getattr(event.message_obj, "message_id", "") or "")
     if not platform_id or not sender_id or not message_id:
         return None
 
     encoded_message = quote(message_id, safe="")
+    idempotency_parts = [quote(platform_id, safe="")]
+    if bot_id:
+        idempotency_parts.append(quote(bot_id, safe=""))
+    idempotency_parts.append(encoded_message)
     return EventIdentity(
         subject_id=subject_id_from(platform_id, sender_id),
         platform_id=platform_id,
+        bot_id=bot_id,
         sender_id=sender_id,
         message_id=message_id,
-        idempotency_key=f"{quote(platform_id, safe='')}:{encoded_message}",
+        idempotency_key=":".join(idempotency_parts),
     )
 
 

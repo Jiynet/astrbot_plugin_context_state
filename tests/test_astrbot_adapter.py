@@ -31,6 +31,7 @@ from astrbot.core.star.star_handler import (
 )
 from data.plugins.astrbot_plugin_context_state.adapters.astrbot.identity import (
     COMMAND_HANDLED_EXTRA_KEY,
+    resolve_event_identity,
 )
 from data.plugins.astrbot_plugin_context_state.main import ContextStatePlugin
 
@@ -82,11 +83,12 @@ def make_event(
     message_id: str = "message-1",
     platform_id: str = "lark-primary",
     sender_id: str = "user-1",
+    self_id: str = "bot-1",
     private: bool = True,
 ) -> AstrMessageEvent:
     message = AstrBotMessage()
     message.type = MessageType.FRIEND_MESSAGE if private else MessageType.GROUP_MESSAGE
-    message.self_id = "bot-1"
+    message.self_id = self_id
     message.session_id = "session-1"
     message.message_id = message_id
     message.sender = MessageMember(user_id=sender_id, nickname="Test User")
@@ -176,6 +178,40 @@ def get_registered_handler(name: str):
     return next(
         handler for handler in star_handlers_registry if handler.handler_name == name
     )
+
+
+def test_event_idempotency_key_includes_encoded_bot_account():
+    first = resolve_event_identity(
+        make_event(
+            "我睡了",
+            message_id="message:shared",
+            self_id="bot:one",
+        )
+    )
+    second = resolve_event_identity(
+        make_event(
+            "我睡了",
+            message_id="message:shared",
+            self_id="bot:two",
+        )
+    )
+    fallback = resolve_event_identity(
+        make_event(
+            "我睡了",
+            message_id="message:shared",
+            self_id="",
+        )
+    )
+
+    assert first is not None
+    assert second is not None
+    assert fallback is not None
+    assert first.subject_id == second.subject_id
+    assert first.bot_id == "bot:one"
+    assert first.idempotency_key == "lark-primary:bot%3Aone:message%3Ashared"
+    assert second.idempotency_key == "lark-primary:bot%3Atwo:message%3Ashared"
+    assert fallback.idempotency_key == "lark-primary:message%3Ashared"
+    assert first.idempotency_key != second.idempotency_key
 
 
 def matching_message_handlers(event: AstrMessageEvent, config: dict):

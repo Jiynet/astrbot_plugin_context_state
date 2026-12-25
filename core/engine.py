@@ -100,6 +100,8 @@ class ContextStateEngine:
                 "list_active_facts",
                 "list_active_exceptions",
                 "list_active_baselines",
+                "list_pending_observations",
+                "get_latest_processed_observed_at",
                 "apply_processing",
                 "apply_correction",
                 "get_subject_timezone",
@@ -119,6 +121,7 @@ class ContextStateEngine:
         self._state_repository = cast(StateRepository, repository)
         self._subject_locks: dict[str, asyncio.Lock] = {}
         self._initialized = False
+        self._recovery_attempted = False
 
     async def initialize(self) -> None:
         """Initialize the repository and mark the Engine ready.
@@ -128,11 +131,15 @@ class ContextStateEngine:
         """
         await self._repository.initialize()
         self._initialized = True
+        if self._processors and not self._recovery_attempted:
+            self._recovery_attempted = True
+            await self._recover_pending_observations()
 
     async def close(self) -> None:
         """Stop accepting observations and close the repository."""
         self._initialized = False
         await self._repository.close()
+        self._recovery_attempted = False
 
     async def observe(
         self,
@@ -184,8 +191,12 @@ class ContextStateEngine:
                     )
                     return saved
 
-                processor = self._processors.get(normalized.domain)
-                if processor is None:
+                final_status = await self._process_persisted_observation(
+                    normalized,
+                    processing_at=received_at,
+                    timezone=timezone,
+                )
+                if final_status is None:
                     self._telemetry.record(
                         "observation.accepted",
                         subject_id=subject_id,
@@ -195,53 +206,6 @@ class ContextStateEngine:
                     )
                     return saved
 
-                active_facts = await self._state_repository.list_active_facts(
-                    subject_id,
-                    normalized.domain,
-                )
-                active_exceptions = await self._state_repository.list_active_exceptions(
-                    subject_id,
-                    normalized.domain,
-                )
-                effective_timezone = await self._effective_timezone(
-                    subject_id,
-                    timezone,
-                )
-                decision = processor.process(
-                    normalized,
-                    active_facts,
-                    active_exceptions=active_exceptions,
-                    at=received_at,
-                    timezone=effective_timezone,
-                )
-                await self._state_repository.apply_processing(
-                    normalized.id,
-                    decision,
-                )
-                final_status: ProcessingStatus = (
-                    "processed" if decision is not None else "rejected"
-                )
-                if decision is None:
-                    self._telemetry.record(
-                        "observation.rejected",
-                        subject_id=subject_id,
-                        domain=normalized.domain,
-                        reason_code="ignored_by_processor",
-                        schema_version=1,
-                    )
-                else:
-                    self._telemetry.record(
-                        "observation.accepted",
-                        subject_id=subject_id,
-                        domain=normalized.domain,
-                        reason_code="processed",
-                        schema_version=1,
-                    )
-                    self._record_decision(
-                        subject_id,
-                        normalized.domain,
-                        decision,
-                    )
                 return ObservationSaveResult(
                     observation=replace(
                         saved.observation,
@@ -265,6 +229,202 @@ class ContextStateEngine:
                 schema_version=1,
             )
             raise
+
+    async def _process_persisted_observation(
+        self,
+        observation: Observation,
+        *,
+        processing_at: datetime,
+        timezone: str,
+    ) -> ProcessingStatus | None:
+        processor = self._processors.get(observation.domain)
+        if processor is None:
+            return None
+
+        active_facts = await self._state_repository.list_active_facts(
+            observation.subject_id,
+            observation.domain,
+        )
+        active_exceptions = await self._state_repository.list_active_exceptions(
+            observation.subject_id,
+            observation.domain,
+        )
+        effective_timezone = await self._effective_timezone(
+            observation.subject_id,
+            timezone,
+        )
+        decision = processor.process(
+            observation,
+            active_facts,
+            active_exceptions=active_exceptions,
+            at=processing_at,
+            timezone=effective_timezone,
+        )
+        await self._state_repository.apply_processing(
+            observation.id,
+            decision,
+        )
+        final_status: ProcessingStatus = (
+            "processed" if decision is not None else "rejected"
+        )
+        if decision is None:
+            self._telemetry.record(
+                "observation.rejected",
+                subject_id=observation.subject_id,
+                domain=observation.domain,
+                reason_code="ignored_by_processor",
+                schema_version=1,
+            )
+        else:
+            self._telemetry.record(
+                "observation.accepted",
+                subject_id=observation.subject_id,
+                domain=observation.domain,
+                reason_code="processed",
+                schema_version=1,
+            )
+            self._record_decision(
+                observation.subject_id,
+                observation.domain,
+                decision,
+            )
+        return final_status
+
+    async def _recover_pending_observations(self) -> None:
+        try:
+            pending = await self._state_repository.list_pending_observations()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._telemetry.record(
+                "observation.recovery_failed",
+                reason_code=type(exc).__name__,
+                schema_version=1,
+            )
+            return
+        if not pending:
+            return
+
+        grouped: dict[str, dict[str, list[Observation]]] = {}
+        for observation in pending:
+            grouped.setdefault(observation.subject_id, {}).setdefault(
+                observation.domain,
+                [],
+            ).append(observation)
+
+        for subject_id in sorted(grouped):
+            lock = self._subject_locks.setdefault(subject_id, asyncio.Lock())
+            async with lock:
+                for domain in sorted(grouped[subject_id]):
+                    await self._recover_pending_domain(
+                        subject_id,
+                        domain,
+                        grouped[subject_id][domain],
+                    )
+
+    async def _recover_pending_domain(
+        self,
+        subject_id: str,
+        domain: str,
+        pending: list[Observation],
+    ) -> None:
+        if domain not in self._processors:
+            self._telemetry.record(
+                "observation.recovery_skipped",
+                subject_id=subject_id,
+                domain=domain,
+                reason_code="processor_unavailable",
+                schema_version=1,
+            )
+            return
+        try:
+            watermark = await self._state_repository.get_latest_processed_observed_at(
+                subject_id,
+                domain,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._telemetry.record(
+                "observation.recovery_failed",
+                subject_id=subject_id,
+                domain=domain,
+                reason_code=type(exc).__name__,
+                schema_version=1,
+            )
+            return
+
+        for observation in pending:
+            observed_at = observation.observed_at
+            if observed_at is None:
+                self._telemetry.record(
+                    "observation.recovery_failed",
+                    subject_id=subject_id,
+                    domain=domain,
+                    reason_code="missing_observed_at",
+                    schema_version=1,
+                )
+                break
+            if watermark is not None and observed_at <= watermark:
+                try:
+                    await self._state_repository.apply_processing(
+                        observation.id,
+                        None,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._telemetry.record(
+                        "observation.recovery_failed",
+                        subject_id=subject_id,
+                        domain=domain,
+                        reason_code=type(exc).__name__,
+                        schema_version=1,
+                    )
+                    break
+                self._telemetry.record(
+                    "observation.recovery_rejected",
+                    subject_id=subject_id,
+                    domain=domain,
+                    reason_code="stale_watermark",
+                    schema_version=1,
+                )
+                continue
+
+            try:
+                processing_at = self._read_clock()
+                final_status = await self._process_persisted_observation(
+                    observation,
+                    processing_at=processing_at,
+                    timezone="UTC",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._telemetry.record(
+                    "observation.recovery_failed",
+                    subject_id=subject_id,
+                    domain=domain,
+                    reason_code=type(exc).__name__,
+                    schema_version=1,
+                )
+                break
+            if final_status is None:
+                self._telemetry.record(
+                    "observation.recovery_skipped",
+                    subject_id=subject_id,
+                    domain=domain,
+                    reason_code="processor_unavailable",
+                    schema_version=1,
+                )
+                break
+            self._telemetry.record(
+                "observation.recovered",
+                subject_id=subject_id,
+                domain=domain,
+                reason_code=final_status,
+                schema_version=1,
+            )
 
     async def resolve(
         self,

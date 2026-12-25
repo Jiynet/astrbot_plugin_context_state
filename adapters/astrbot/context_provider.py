@@ -87,13 +87,13 @@ class AstrBotContextProvider:
             return False
 
         try:
-            timezone = await resolve_effective_timezone(
-                self._engine,
-                identity.subject_id,
-                self._context,
-                event,
-            )
             async with asyncio.timeout(_ENGINE_TIMEOUT_SECONDS):
+                timezone = await resolve_effective_timezone(
+                    self._engine,
+                    identity.subject_id,
+                    self._context,
+                    event,
+                )
                 snapshot = await self._engine.get_context(
                     identity.subject_id,
                     domains=["temporal"],

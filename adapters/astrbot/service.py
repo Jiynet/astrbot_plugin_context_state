@@ -41,9 +41,9 @@ class AstrBotContextStateService:
             raise ValueError("domains must be a list of strings or None")
 
         subject_id = subject_id_from(platform_id, platform_user_id)
-        saved_timezone = await self._engine.get_subject_timezone(subject_id)
-        timezone = saved_timezone or resolve_default_timezone(self._context)
         async with asyncio.timeout(_SERVICE_TIMEOUT_SECONDS):
+            saved_timezone = await self._engine.get_subject_timezone(subject_id)
+            timezone = saved_timezone or resolve_default_timezone(self._context)
             snapshot = await self._engine.get_context(
                 subject_id,
                 domains=domains,
