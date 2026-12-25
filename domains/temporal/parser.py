@@ -35,37 +35,40 @@ _QUESTION_RE = re.compile(
 )
 _THIRD_PARTY_RE = re.compile(
     r"他们|她们|朋友|同事|家人|对象|老婆|老公|爸爸|妈妈|孩子|"
-    r"老板|室友|别人|有人|他|她"
+    r"老板|室友|别人|有人|我妈|我爸|他|她"
 )
-_PAST_RE = re.compile(r"昨天|前天|昨晚|上周|上礼拜|上个月|以前|曾经|刚才")
+_PAST_RE = re.compile(r"昨天|前天|昨晚|上周|上礼拜|上个月|以前|曾经|刚才|之前|今天早上")
 _FUTURE_RE = re.compile(
     r"明天|后天|明晚|下周|下礼拜|下个月|待会|等会|一会儿|"
     r"稍后|过几天|过会儿|回头|晚点|晚一点"
 )
 _PLAN_OR_HYPOTHESIS_RE = re.compile(
     r"打算|计划|准备|希望|想|应该|可能|也许|或许|估计|大概|"
-    r"不一定|如果|要是|假设|万一|考虑|争取|尽量|需要|需|得|该|"
+    r"不一定|如果|要是|假如|假设|万一|考虑|争取|尽量|需要|需|得|该|"
+    r"然后|"
     r"差一点|差点|快(?:要)?"
 )
 _NEGATION_RE = re.compile(r"没|没有|不|未|别|甭|并非|不是")
 
 _SCHEDULED_OVERTIME_RE = re.compile(
     r"^(?:我)?(?:今天|今晚|今天晚上)(?:晚上)?"
-    r"(?:要|得|需要|还得)?加班(?:到.+)?(?:了)?$"
+    r"(?:临时|又|还|要|得|需要|去公司|去|留下来|通宵)*"
+    r"加班(?:到.+)?(?:了)?$"
 )
 
 _OFF_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
-        r"^(?:我)?今天(?:要)?(?:请假|休假)(?:了)?$",
-        r"^(?:我)?今天请(?:了)?一天假(?:了)?$",
-        r"^(?:我)?今天(?:请)?(?:病假|事假|年假|休假)(?:了)?$",
-        r"^(?:我)?今天(?:休息|调休)(?:一天)?(?:了)?$",
-        r"^(?:我)?今天在家休息(?:一天)?(?:了)?$",
-        r"^(?:我)?今天不(?:用)?(?:去)?上班(?:了)?$",
-        r"^(?:我)?今天不用上班(?:了)?$",
+        r"^(?:(?:我)?今天|今天(?:我)?)(?:要|就)?"
+        r"(?:请假|休假|请(?:病假|事假|年假)|休(?:病假|事假|年假))"
+        r"(?:一天|半天)?(?:在家休息)?(?:一天|半天)?了?$",
+        r"^(?:(?:我)?今天|今天(?:我)?)"
+        r"请(?:了)?(?:一天|半天)(?:假|病假|事假|年假)$",
+        r"^(?:(?:我)?今天|今天(?:我)?)"
+        r"(?:休息|调休|在家休息|在家休病假)(?:一天|半天)?了?$",
+        r"^(?:我)?今天(?:就)?不(?:用)?(?:去)?上班(?:了)?$",
         r"^(?:我)?(?:请假|调休|休假)了$",
-        r"^(?:我)?请了一天假(?:了)?$",
+        r"^(?:我)?请(?:了)?(?:一天|半天)(?:假|病假|事假|年假)$",
     )
 )
 _AMBIGUOUS_WORK_LOCATION_RE = re.compile(r"(?:今天|现在)?(?:我)?(?:不|没)去公司(?:了)?")
@@ -74,44 +77,45 @@ _SLEEP_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
         r"^(?:我)?(?:现在|已经|刚刚?|今天|今晚|先)?"
-        r"(?:要|去|上床|回房)(?:睡觉|睡)了$",
-        r"^(?:我)?(?:现在|已经|刚刚?|今天|今晚|先)?"
-        r"(?:睡觉|睡下)了$",
-        r"^(?:我)?(?:现在|已经|刚刚?|今天|今晚)?睡着了$",
+        r"(?:要|去|上床|躺下|回房|关灯|熄灯)?(?:就)?"
+        r"(?:睡觉|睡下|睡着|睡)了$",
         r"^(?:今晚|今天|现在)(?:我)?(?:要|去)?睡了$",
-        r"^(?:我)?(?:现在|已经|刚刚?|今天|今晚|先)?"
-        r"(?:要|去)?睡了$",
-        r"^(?:我)?(?:现在|已经|刚刚?|先)(?:要|去)?睡$",
+        r"^(?:我)?(?:现在|已经|刚刚?|先)(?:要|去|上床)?睡$",
     )
 )
 _WAKE_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
-        r"^(?:我)?(?:现在|已经|刚刚?|今天|早上)?"
-        r"(?:醒了|睡醒了|醒来了|起床了|起来了)$",
-        r"^(?:我)?(?:已经|刚刚?)醒来$",
-        r"^(?:我)?(?:已经|刚刚?)起床$",
-        r"^(?:我)?(?:已经|刚刚?)醒$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|早上|今早)?"
+        r"(?:睡醒|醒过来|醒来|醒|起床|起来)了$",
+        r"^(?:我)?(?:已经|刚刚?)"
+        r"(?:睡醒|醒过来|醒来|醒|起床|起来)$",
     )
 )
 _WORK_END_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
-        r"^(?:我)?(?:现在|已经|刚刚?|今天)?"
-        r"(?:下班|收工|结束工作|工作结束)了$",
-        r"^(?:我)?(?:现在|已经|刚刚?)?下班$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|先)?"
+        r"(?:提前)?(?:下班|收工)(?:到家|回家)?了$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|先)?"
+        r"(?:结束工作|工作结束)了$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|先)?"
+        r"工作(?:终于|总算)?结束了$",
+        r"^(?:我)?(?:现在|已经|刚刚?|先)(?:提前)?"
+        r"(?:下班|收工)(?:到家|回家)?$",
     )
 )
 _WORK_START_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
-        r"^(?:我)?(?:现在|已经|刚刚?|今天)?"
-        r"(?:开始工作|开始上班|上班|工作|开工)了$",
-        r"^(?:现在|已经|今天)(?:我)?"
-        r"(?:开始工作|开始上班|上班|工作|开工)了$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|今早|早上|上午)?"
+        r"(?:打卡)?(?:到公司打卡|开始工作|开始上班|上班|工作|开工|到公司)了$",
+        r"^(?:现在|已经|今天|今早)(?:我)?(?:打卡)?"
+        r"(?:开始工作|开始上班|上班|工作|开工|到公司|到公司打卡)了$",
+        r"^(?:我)?(?:现在|已经|刚刚?|今天|今早)?"
+        r"(?:开始工作|开始上班|开工|到公司|到公司打卡)$",
         r"^(?:我)?(?:现在|已经|今天|刚刚?)?"
         r"(?:正在|在)(?:公司)?(?:上班|工作)$",
-        r"^(?:我)?(?:已经|刚刚?)?到公司(?:了)?$",
     )
 )
 
@@ -126,12 +130,15 @@ _AFFIRMATIVE_CORRECTION_RE = re.compile(
     r"(?:上班|工作|睡觉|睡|醒)"
 )
 _OVERTIME_CANCEL_RE = re.compile(
-    r"(?:今晚|今天|今天晚上)?不(?:用|需要)?加班了"
+    r"(?:今晚|今天|今天晚上)?不(?:用|需要)?(?:去)?加班了"
     r"|(?:撤回|取消|收回).{0,8}加班"
+    r"|(?:今晚|今天)?(?:的)?加班(?:的事)?(?:我)?(?:取消|撤回|收回)了?"
 )
 _LEAVE_CANCEL_RE = re.compile(
     r"(?:今天)?不请假了"
     r"|(?:撤回|取消|收回).{0,8}(?:请假|休假|休息)"
+    r"|(?:今天)?(?:的)?(?:请假|休假|休息)(?:的事)?"
+    r"(?:我)?(?:取消|撤回|收回)了?"
 )
 
 
@@ -175,18 +182,23 @@ class DeterministicTemporalParser:
         if self._is_question(text):
             return self._ignored("question")
 
+        third_party = self._is_third_party(text)
         if "baseline" in candidate.topics:
+            if third_party:
+                return self._ignored("third_party")
             return self._parse_baseline(text)
 
-        correction = self._parse_correction(text)
+        correction = None if third_party else self._parse_correction(text)
         if correction is not None:
             return correction
 
         resolved: list[TemporalParseResult] = []
         ignored: list[TemporalParseResult] = []
         ambiguous: list[TemporalParseResult] = []
+        clause_outcomes: list[tuple[str, TemporalParseResult]] = []
         for clause in self._split_clauses(text):
             outcome = self._parse_clause(clause)
+            clause_outcomes.append((clause, outcome))
             if outcome.status == "resolved":
                 resolved.append(outcome)
             elif outcome.status == "ambiguous":
@@ -196,6 +208,14 @@ class DeterministicTemporalParser:
 
         unique_resolved = self._deduplicate(resolved)
         if len(unique_resolved) == 1:
+            if self._has_conflicting_work_directive(
+                clause_outcomes,
+                unique_resolved[0],
+            ):
+                return self._ambiguous(
+                    "mixed_temporal_instructions",
+                    confidence=0.4,
+                )
             return unique_resolved[0]
         if len(unique_resolved) > 1:
             return self._ambiguous("multiple_temporal_claims", confidence=0.4)
@@ -333,17 +353,18 @@ class DeterministicTemporalParser:
         if _FUTURE_RE.search(clause):
             return self._ignored("future_time")
 
-        scheduled_overtime = _SCHEDULED_OVERTIME_RE.fullmatch(clause)
+        action_clause = self._normalize_action_tail(clause)
+        scheduled_overtime = _SCHEDULED_OVERTIME_RE.fullmatch(action_clause)
         if _PLAN_OR_HYPOTHESIS_RE.search(clause) and scheduled_overtime is None:
             return self._ignored("plan_or_hypothesis")
 
         if scheduled_overtime is not None:
             return self._resolved("overtime_evening", "evening")
 
-        if any(pattern.fullmatch(clause) for pattern in _OFF_PATTERNS):
+        if any(pattern.fullmatch(action_clause) for pattern in _OFF_PATTERNS):
             return self._resolved("off_local_day", "local_day")
 
-        if _AMBIGUOUS_WORK_LOCATION_RE.fullmatch(clause):
+        if _AMBIGUOUS_WORK_LOCATION_RE.fullmatch(action_clause):
             return self._ambiguous(
                 "work_location_ambiguous",
                 confidence=0.45,
@@ -352,18 +373,18 @@ class DeterministicTemporalParser:
         if _NEGATION_RE.search(clause):
             return self._ignored("negation")
 
-        if any(pattern.fullmatch(clause) for pattern in _WORK_END_PATTERNS):
+        if any(pattern.fullmatch(action_clause) for pattern in _WORK_END_PATTERNS):
             return self._resolved("work_ended", "current")
-        if any(pattern.fullmatch(clause) for pattern in _WORK_START_PATTERNS):
+        if any(pattern.fullmatch(action_clause) for pattern in _WORK_START_PATTERNS):
             return self._resolved("work_started", "current")
-        if any(pattern.fullmatch(clause) for pattern in _WAKE_PATTERNS):
+        if any(pattern.fullmatch(action_clause) for pattern in _WAKE_PATTERNS):
             return self._resolved("awake", "current")
-        if any(pattern.fullmatch(clause) for pattern in _SLEEP_PATTERNS):
+        if any(pattern.fullmatch(action_clause) for pattern in _SLEEP_PATTERNS):
             return self._resolved("sleep_started", "current")
 
         if "休息" in clause:
             return self._ambiguous("rest_ambiguous", confidence=0.45)
-        if "公司" in clause or "班" in clause or "工作" in clause:
+        if "公司" in clause or "班" in clause or "工作" in clause or "办公" in clause:
             return self._ambiguous("work_state_ambiguous", confidence=0.35)
         return self._ignored("not_temporal_clause")
 
@@ -384,6 +405,23 @@ class DeterministicTemporalParser:
     def _is_third_party(text: str) -> bool:
         sanitized = text.replace("其他", "")
         return bool(_THIRD_PARTY_RE.search(sanitized))
+
+    @staticmethod
+    def _normalize_action_tail(clause: str) -> str:
+        return re.sub(r"(?:啦|咯|喽)$", "了", clause)
+
+    @staticmethod
+    def _has_conflicting_work_directive(
+        clause_outcomes: list[tuple[str, TemporalParseResult]],
+        resolved: TemporalParseResult,
+    ) -> bool:
+        if resolved.intent != "work_ended":
+            return False
+        directive = re.compile(r"(?:让我|叫我|通知我|要求我).{0,12}(?:加班|上班|工作)")
+        return any(
+            outcome.reason_code == "third_party" and directive.search(clause)
+            for clause, outcome in clause_outcomes
+        )
 
     @staticmethod
     def _deduplicate(

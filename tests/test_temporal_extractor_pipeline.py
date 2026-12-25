@@ -21,6 +21,7 @@ from data.plugins.astrbot_plugin_context_state.domains.temporal.models import (
 )
 
 BENCHMARK_PATH = Path(__file__).parent / "data" / "temporal_extractor_benchmark.jsonl"
+HOLDOUT_PATH = Path(__file__).parent / "data" / "temporal_extractor_holdout.jsonl"
 
 
 def canonical_outcome(observation: Observation | None) -> str | None:
@@ -52,14 +53,14 @@ def canonical_outcome(observation: Observation | None) -> str | None:
     raise AssertionError(f"Unexpected observation type: {observation.observation_type}")
 
 
-def load_benchmark() -> list[dict[str, str | None]]:
-    with BENCHMARK_PATH.open(encoding="utf-8") as handle:
+def load_cases(path: Path) -> list[dict[str, str | None]]:
+    with path.open(encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def evaluate_benchmark() -> dict[str, object]:
+def evaluate_cases(path: Path) -> dict[str, object]:
     extractor = TemporalExtractor()
-    cases = load_benchmark()
+    cases = load_cases(path)
     true_positive = 0
     false_positive = 0
     false_negative = 0
@@ -67,6 +68,9 @@ def evaluate_benchmark() -> dict[str, object]:
     true_negative = 0
     unmatched = 0
     no_observation = 0
+    statuses: dict[str, int] = {}
+    ambiguous_reasons: dict[str, int] = {}
+    disambiguation_candidates = 0
     errors: list[dict[str, object]] = []
 
     for index, case in enumerate(cases):
@@ -78,6 +82,13 @@ def evaluate_benchmark() -> dict[str, object]:
             observation_id=f"benchmark-{index}",
         )
         actual = canonical_outcome(result.observation)
+        statuses[result.status] = statuses.get(result.status, 0) + 1
+        if result.status == "ambiguous":
+            ambiguous_reasons[result.reason_code] = (
+                ambiguous_reasons.get(result.reason_code, 0) + 1
+            )
+        if result.requires_disambiguation:
+            disambiguation_candidates += 1
         if result.observation is None:
             no_observation += 1
         if result.status == "unmatched":
@@ -145,8 +156,19 @@ def evaluate_benchmark() -> dict[str, object]:
         ),
         "unmatched_rate": unmatched / len(cases) if cases else 0.0,
         "no_observation_rate": no_observation / len(cases) if cases else 0.0,
+        "statuses": dict(sorted(statuses.items())),
+        "ambiguous_reasons": dict(sorted(ambiguous_reasons.items())),
+        "disambiguation_candidates": disambiguation_candidates,
         "errors": errors,
     }
+
+
+def evaluate_benchmark() -> dict[str, object]:
+    return evaluate_cases(BENCHMARK_PATH)
+
+
+def evaluate_holdout() -> dict[str, object]:
+    return evaluate_cases(HOLDOUT_PATH)
 
 
 def test_candidate_detector_and_parser_are_independently_usable():
@@ -212,6 +234,21 @@ def test_benchmark_quality_baseline():
     assert metrics["recall"] >= 0.95
     assert metrics["false_positive_rate"] <= 0.03
     assert metrics["errors"] == []
+
+
+def test_holdout_acceptance_baseline():
+    metrics = evaluate_holdout()
+
+    assert 100 <= metrics["total"] <= 150
+    assert metrics["positives"] >= 40
+    assert metrics["negatives"] >= 70
+    assert metrics["precision"] >= 0.98
+    assert metrics["recall"] >= 0.90
+    assert metrics["false_positive_rate"] <= 0.02
+    assert sum(metrics["ambiguous_reasons"].values()) == metrics["statuses"].get(
+        "ambiguous",
+        0,
+    )
 
 
 def test_llm_disambiguation_output_cannot_bypass_observation_allowlist():

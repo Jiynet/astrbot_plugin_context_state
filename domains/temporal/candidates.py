@@ -22,9 +22,12 @@ _TOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("work_end", re.compile(r"下班|收工|工作结束|结束工作")),
     (
         "leave",
-        re.compile(r"请假|请.{0,4}假|调休|休假|休息|不上班|不用上班|不去公司"),
+        re.compile(
+            r"请假|请.{0,4}假|休.{0,2}假|调休|休假|休息|"
+            r"不上班|不用上班|不去公司"
+        ),
     ),
-    ("work", re.compile(r"上班|工作|开工|公司")),
+    ("work", re.compile(r"上班|工作|开工|办公|公司")),
 )
 
 
