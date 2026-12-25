@@ -1,6 +1,6 @@
 # Temporal Context State 上线阶段实施方案
 
-状态：阶段一、阶段二已完成，阶段三至阶段五待执行。
+状态：阶段一至阶段三已完成，阶段四、阶段五待执行。
 
 本方案只规划上线前剩余工作，不改变当前已完成的 Observation、Fact、Exception、Baseline、Projection、ContextSnapshot 和 Delivery Policy 分层。
 
@@ -66,7 +66,7 @@
 
 完成结果：已实现启动期水位线恢复、机器人账号幂等键和查询总超时；完整插件回归 `73 passed`。详见 `docs/temporal-reliability-report.md`。
 
-## 阶段三：真实 AstrBot 与 Provider 端到端验收
+## 阶段三：真实 AstrBot 与 Provider 端到端验收（已完成）
 
 预计 3 至 5 天。
 
@@ -97,6 +97,8 @@
 - 任何内部故障都不阻断普通聊天。
 
 交付物：真实环境验收表与失败降级记录。
+
+完成结果：已在现有远端 AstrBot 4.30.5 部署插件，并通过真实 WebChat → Runtime → DeepSeek Provider 完成功能、重启恢复、故障降级和延迟验收。注入 P95 为 11.63ms；验收后测试数据已全部清理。详见 `docs/temporal-e2e-acceptance-report.md`。
 
 ## 阶段四：固定对话集效果评估
 

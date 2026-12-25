@@ -52,6 +52,7 @@ class MutableClock:
 class RecordingTelemetry:
     def __init__(self) -> None:
         self.events: list[tuple[str, str | None]] = []
+        self.durations: list[tuple[str, float | None]] = []
 
     def record(
         self,
@@ -64,6 +65,7 @@ class RecordingTelemetry:
         schema_version: int | None = None,
     ) -> None:
         self.events.append((event, reason_code))
+        self.durations.append((event, duration_ms))
 
 
 class SelectiveFailureProcessor:
@@ -188,16 +190,14 @@ async def test_startup_recovers_pending_after_watermark_in_order(tmp_path):
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'pending-sleep'",
+            "SELECT processing_status FROM observations WHERE id = 'pending-sleep'",
         )
         == "processed"
     )
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'pending-awake'",
+            "SELECT processing_status FROM observations WHERE id = 'pending-awake'",
         )
         == "processed"
     )
@@ -327,16 +327,14 @@ async def test_recovery_failure_does_not_block_startup_or_other_subjects(tmp_pat
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'recover-a-fail'",
+            "SELECT processing_status FROM observations WHERE id = 'recover-a-fail'",
         )
         == "pending"
     )
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'recover-b-ok'",
+            "SELECT processing_status FROM observations WHERE id = 'recover-b-ok'",
         )
         == "processed"
     )
@@ -348,8 +346,7 @@ async def test_recovery_failure_does_not_block_startup_or_other_subjects(tmp_pat
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'recover-a-fail'",
+            "SELECT processing_status FROM observations WHERE id = 'recover-a-fail'",
         )
         == "pending"
     )
@@ -375,8 +372,7 @@ async def test_recovery_failure_does_not_block_startup_or_other_subjects(tmp_pat
     assert (
         scalar(
             path,
-            "SELECT processing_status FROM observations "
-            "WHERE id = 'recover-a-fail'",
+            "SELECT processing_status FROM observations WHERE id = 'recover-a-fail'",
         )
         == "processed"
     )
@@ -430,12 +426,14 @@ async def test_context_provider_timeout_covers_timezone_lookup_and_snapshot_quer
     event.message_str = "我现在是什么状态"
     event.get_extra.return_value = None
     request = SimpleNamespace(extra_user_content_parts=[])
+    telemetry = RecordingTelemetry()
     provider = AstrBotContextProvider(
         SlowProbeEngine(),
         context,
         MagicMock(),
         MagicMock(),
         max_context_chars=1200,
+        telemetry=telemetry,
     )
 
     started = time.monotonic()
@@ -445,3 +443,8 @@ async def test_context_provider_timeout_covers_timezone_lookup_and_snapshot_quer
 
     assert elapsed < 0.24
     assert request.extra_user_content_parts == []
+    assert ("context.skipped", "TimeoutError") in telemetry.events
+    assert any(
+        event == "context.skipped" and duration_ms is not None and duration_ms > 0
+        for event, duration_ms in telemetry.durations
+    )
